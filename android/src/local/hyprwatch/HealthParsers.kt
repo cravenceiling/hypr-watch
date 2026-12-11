@@ -76,6 +76,9 @@ private fun decode(id: HealthFileId, pad: Int, r: HealthByteReader): HealthParse
             HealthDetailType.SUMMARY -> parseDailySummary(id, r)?.let(::parsed) ?: unsupported("Daily summary v$v")
             else -> unsupported("Daily ${id.detailType.name}")
         }
+        HealthSubtype.ACTIVITY_NAP ->
+            if (id.detailType != HealthDetailType.DETAILS || v != 2) unsupported("Nap ${id.detailType.name} v$v")
+            else parsed(parseNaps(id, r))
         HealthSubtype.ACTIVITY_SLEEP_STAGES ->
             if (id.detailType != HealthDetailType.DETAILS) unsupported("Sleep stages ${id.detailType.name}")
             else if (v != 2) unsupported("Sleep stages v$v")
@@ -279,113 +282,175 @@ private fun parseSleepDetails(id: HealthFileId, r: HealthByteReader): HealthData
     val headerSize = when (v) {
         1, 2, 3, 4 -> 1
         5 -> 2
+        6 -> 3
         else -> return null
     }
     val header = r.bytes(headerSize)
-    var idx = 0
     val isAwake = r.u8()
-    idx++
     val bedTime = r.i32().toLong()
-    idx++
     val wakeupTime = r.i32().toLong()
-    idx++
-    var quality: Int? = null
-    if (v >= 4) {
-        if (validData(header, idx)) quality = r.u8()
-        idx++
-    }
+    // v1-v4 retain the observed layout; v5+ flags start at startTime, not sleepFull.
+    val qualityBit = if (v >= 5) 2 else 3
+    val quality = if (v >= 5 || v == 4 && validData(header, qualityBit)) r.u8().takeIf { validData(header, qualityBit) && it in 40..100 } else null
     var intoBed: Long? = null
+    var leaveBed: Long? = null
+    var efficiency: Int? = null
+    var latency: Long? = null
+    var inBed: Long? = null
     if (v >= 5) {
-        r.skip(9) // unverified metadata
-        intoBed = r.i32().toLong()
-        r.skip(4) // second wakeup time, equal to the first
-        idx += 5
+        efficiency = r.u8().takeIf { validData(header, 3) }
+        latency = r.i32().toLong().takeIf { validData(header, 4) }
+        inBed = r.i32().toLong().takeIf { validData(header, 5) }
+        intoBed = r.i32().toLong().takeIf { validData(header, 6) }
+        leaveBed = r.i32().toLong().takeIf { validData(header, 7) }
     }
-    // HR (u8), SpO2 (u8) and v3+ snore (f32) series. GB skips them; so does this port.
-    // Sample time would be firstRecordTime (bedTime before v2) + unit * index.
-    for (sampleSize in if (v >= 3) intArrayOf(1, 1, 4) else intArrayOf(1, 1)) {
-        if (validData(header, idx)) {
-            r.skip(2) // unit, seconds per sample
-            val count = r.i16()
-            if (count > 0) {
-                if (v >= 2) r.skip(4) // firstRecordTime
-                r.skip(count * sampleSize)
+    // v6 fixed HRV summaries: six u16 values, a u32 timestamp, then four u16 values.
+    if (v == 6) r.skip(24)
+    val signals = ArrayList<SleepSignal>()
+    val series = if (v == 6) listOf("heart_rate", "spo2", "hrv", "snore")
+        else if (v >= 3) listOf("heart_rate", "spo2", "snore") else listOf("heart_rate", "spo2")
+    val firstBit = when { v == 6 -> 19; v == 5 -> 8; v >= 4 -> 4; else -> 3 }
+    val signalStart = r.pos
+    try {
+        for ((i, kind) in series.withIndex()) {
+            if (!validData(header, firstBit + i)) continue
+            val unit = r.u16()
+            val count = r.u16()
+            val first = if (count > 0 && v >= 2) r.i32().toLong() else bedTime
+            val size = when (kind) { "snore" -> 4; "hrv" -> 2; else -> 1 }
+            val bytes = r.bytes(count * size)
+            val d = HealthByteReader(bytes, 0, bytes.size)
+            repeat(count) { n ->
+                val value = when (kind) { "snore" -> (d.i32().toLong() and 0xFFFFFFFFL).toDouble(); "hrv" -> d.u16().toDouble(); else -> d.u8().toDouble() }
+                if (signals.size < MAX_MANUAL_SAMPLES && value > 0 && unit > 0 && (kind != "spo2" || value <= 100) && (kind != "heart_rate" || value != 255.0)) {
+                    signals.add(SleepSignal(first + n * unit.toLong(), kind, value))
+                }
             }
         }
-        idx++
+    } catch (e: HealthTruncatedException) {
+        // A bad assist count must not discard the night; recover the stage packet stream.
+        signals.clear()
+        r.pos = signalStart
     }
-
-    val stages = ArrayList<SleepStage>()
-    var minutes: IntArray? = null // total, wake, light, rem, deep from the last summary packet
+    // sleepIdx identifies independent sleeps. Later summaries replace only that index.
+    val summaries = LinkedHashMap<Int, Pair<Long, IntArray>>()
+    val snapshots = ArrayList<Pair<Long, List<SleepStage>>>()
+    var lastSummary: IntArray? = null
+    val respiration = ArrayList<SleepPacket>()
     var dropped = false
     try {
         while (r.remaining() >= 17) {
             if (!findStagePacket(r)) break
-            r.u8() // header length, "seems to always be 17"
-            val ts = r.i64() // seconds for types 16 and 17
-            r.u8() // parity
+            r.u8()
+            val ts = r.i64()
+            r.u8()
             val type = r.u8()
-            val dataLen = (r.u8() shl 8) or r.u8()
-            // These types carry no data; the length bytes are believed to be flags.
-            if (type == 0x2 || type == 0x3 || type == 0x9 || type == 0xc || type == 0xd || type == 0xe || type == 0xf || type == 0x12) continue
-            val d = HealthByteReader(r.bytes(dataLen), 0, dataLen)
+            val dataLen = r.u16be()
+            if (type in listOf(2, 3, 9, 12, 13, 14, 15, 18)) continue
+            val payload = r.bytes(dataLen)
+            val d = HealthByteReader(payload, 0, dataLen)
             when (type) {
                 16 -> {
-                    d.u8() // sleep index << 4 | wake count
-                    val total = d.u16be()
-                    val wake = d.u16be()
-                    val light = d.u16be()
-                    val rem = d.u16be()
-                    val deep = d.u16be()
-                    d.u8() // flags: 0x10 has REM, 0x04 has stages
-                    d.u8() // unknown minutes
-                    minutes = intArrayOf(total, wake, light, rem, deep)
+                    val indexAndWakes = d.u8()
+                    val m = IntArray(6)
+                    repeat(5) { m[it] = d.u16be() }
+                    m[5] = indexAndWakes and 15
+                    d.u8()
+                    d.u8()
+                    summaries[indexAndWakes ushr 4] = ts to m
+                    lastSummary = m
                 }
                 17 -> {
-                    // The watch rewrites the night as it goes: each 16/17 pair is a fresh snapshot
-                    // from bed time, so a later packet replaces every stage from its start on. GB
-                    // keys stages by timestamp, so it only overwrites the ones that start at the same time.
-                    stages.removeAll { it.start >= ts }
+                    val stages = ArrayList<SleepStage>()
                     var start = ts
                     repeat(dataLen / 2) {
                         limit(stages.size, MAX_SLEEP_STAGES, "sleep stages")
                         val value = d.u16be()
-                        val raw = value shr 12
+                        val raw = value ushr 12
                         val duration = value and 0xFFF
                         stages.add(SleepStage(start, sleepDetailsStage(raw), raw, duration))
                         start += duration * 60L
                     }
+                    snapshots.add(ts to stages)
                 }
-                // 1 RR intervals, 0x0A respiration, 0x65 sentinel: not mapped to records.
+                1, 10 -> {
+                    limit(respiration.size, MAX_MANUAL_SAMPLES, "sleep respiration packets")
+                    respiration.add(SleepPacket(ts, type, payload.joinToString("") { "%02x".format(it.toInt() and 255) }))
+                }
             }
         }
     } catch (e: HealthTruncatedException) {
-        // GB keeps the summary but drops the stages.
         dropped = true
     }
-    val m = minutes
-    return HealthData.Sleep(
-        listOf(
-            SleepSession(
-                bedTime = bedTime,
-                wakeupTime = wakeupTime,
-                tzOffsetSeconds = id.tzOffsetSeconds,
-                // GB calls this byte isAwake and comments "!isSleepFinish", but every completed night
-                // from a Redmi Watch 5 Active (v2, file stamped at wake-up, wake_up packet present)
-                // has 1. Read 1 as awake, so finished. No in-progress night has been seen yet.
-                finished = isAwake == 1,
-                intoBedTime = intoBed,
-                sleepQuality = quality,
-                totalMinutes = m?.get(0),
-                awakeMinutes = m?.get(1),
-                lightMinutes = m?.get(2),
-                remMinutes = m?.get(3),
-                deepMinutes = m?.get(4),
-                stages = if (dropped) emptyList() else stages,
-                stagesDropped = dropped,
-            ),
-        ),
-    )
+    // Summary timestamps at the header bounds or shared by indices do not identify separate sleeps.
+    val ordered = summaries.values.sortedBy { it.first }
+    val reports = if (ordered.size > 1 && ordered.all { it.first > bedTime && it.first < wakeupTime } &&
+        ordered.zipWithNext().all { (a, b) -> a.first < b.first }) ordered else listOf(bedTime to lastSummary)
+    return HealthData.Sleep(reports.mapIndexedNotNull { i, (time, m) ->
+        val start = if (i == 0) bedTime else time
+        val next = reports.getOrNull(i + 1)?.first ?: wakeupTime
+        val stages = ArrayList<SleepStage>()
+        if (!dropped) for ((ts, snapshot) in snapshots) {
+            if (reports.size > 1 && (ts < start || ts >= next)) continue
+            stages.removeAll { it.start >= ts }
+            stages.addAll(snapshot)
+        }
+        val stageEnd = stages.maxOfOrNull { it.start + (it.durationMinutes ?: 0) * 60L }
+        val end = if (reports.size == 1) wakeupTime else minOf(next,
+            stageEnd ?: (start + ((m?.get(0) ?: 0) + (m?.get(1) ?: 0)) * 60L))
+        if (end <= start) return@mapIndexedNotNull null
+        SleepSession(
+            bedTime = start, wakeupTime = end, tzOffsetSeconds = id.tzOffsetSeconds,
+            finished = isAwake == 1, intoBedTime = if (i == 0) intoBed else null,
+            breathingQuality = if (reports.size == 1) quality else null,
+            totalMinutes = m?.get(0), awakeMinutes = m?.get(1), lightMinutes = m?.get(2),
+            remMinutes = m?.get(3), deepMinutes = m?.get(4),
+            stages = stages, stagesDropped = dropped, wakeCount = m?.get(5),
+            signals = signals.filter { it.time >= start && it.time < end },
+            // Their timestamp scale is undocumented; keep every packet with the file's first session.
+            respirationPackets = if (i == 0) respiration else emptyList(),
+            efficiency = if (reports.size == 1) efficiency else null,
+            latencySeconds = if (reports.size == 1) latency else null,
+            inBedSeconds = if (reports.size == 1) inBed else null,
+            leaveBedTime = if (i == reports.lastIndex) leaveBed else null,
+        )
+    })
+}
+
+private fun parseNaps(id: HealthFileId, r: HealthByteReader): HealthData.Sleep {
+    val header = r.bytes(1)
+    r.u16() // file-wide total, individual naps are delimited by NOT_SLEEP records
+    if (!validData(header, 0)) return HealthData.Sleep(emptyList())
+    val records = ArrayList<SleepStage>()
+    while (r.remaining() > 0) {
+        limit(records.size, MAX_SLEEP_STAGES, "nap stages")
+        val time = r.i32().toLong()
+        val raw = r.u8()
+        records.add(SleepStage(time, sleepStagesStage(raw), raw, null))
+    }
+    val sessions = ArrayList<SleepSession>()
+    val current = ArrayList<SleepStage>()
+    for ((i, record) in records.withIndex()) {
+        if (record.kind == SleepStageKind.NOT_SLEEPING) {
+            if (current.isNotEmpty()) {
+                val bed = current.first().start
+                val stages = current.toList()
+                fun minutes(kind: SleepStageKind) = stages.filter { it.kind == kind }.sumOf { it.durationMinutes ?: 0 }
+                sessions.add(SleepSession(bed, record.start, id.tzOffsetSeconds, true, null, null,
+                    minutes(SleepStageKind.DEEP) + minutes(SleepStageKind.LIGHT) + minutes(SleepStageKind.REM),
+                    minutes(SleepStageKind.DEEP), minutes(SleepStageKind.LIGHT), minutes(SleepStageKind.REM),
+                    minutes(SleepStageKind.AWAKE), stages, false, nap = true))
+                current.clear()
+            }
+        } else {
+            val end = records.getOrNull(i + 1)?.start ?: continue
+            if (end > record.start) current.add(record.copy(durationMinutes = ((end - record.start) / 60).toInt()))
+        }
+    }
+    if (records.lastOrNull()?.kind?.let { it != SleepStageKind.NOT_SLEEPING } == true) {
+        System.err.println("Health parser: dropped unfinished nap at end of file")
+    }
+    return HealthData.Sleep(sessions)
 }
 
 /** GB readStagePacketHeader: slide one byte at a time until the magic matches. */
@@ -436,7 +501,7 @@ private fun parseSleepStages(id: HealthFileId, r: HealthByteReader): HealthData.
                 tzOffsetSeconds = id.tzOffsetSeconds,
                 finished = true,
                 intoBedTime = null,
-                sleepQuality = null,
+                breathingQuality = null,
                 totalMinutes = total,
                 deepMinutes = deep,
                 lightMinutes = light,

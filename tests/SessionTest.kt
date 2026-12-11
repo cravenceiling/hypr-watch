@@ -411,8 +411,8 @@ object SessionTest {
         x.store.write = { stored.set(it) }
         check(!x.health.saveProfile(profile(170)) && stored.get() != null, "Stored, send failure reported as false")
         check(x.logs.last() == "Dropped a profile: Bad key", "Crypto failure is logged")
-        x.health.capture.start()
-        check(x.logs.last() == "Dropped a health command: Bad key", "Capture start survives a crypto failure")
+        check(!x.health.capture.start(), "Capture start reports a refused send without throwing")
+        check(x.logs.contains("Dropped a health command: Bad key") && x.health.capture.status().getString("state") == "idle", "A crypto refusal leaves no stale capture")
     }
 
     /** WatchConnection's wiring with a real WatchAuth: the watch answers authentication with [key]. */

@@ -74,7 +74,7 @@ class MemHealth : TestHealth {
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) =
         latest({ it.minutes }, { it.time }).filter { inRange(it.date, from, to) }.forEach(block)
 
-    override fun sleepSessions(from: String, to: String, limit: Int): List<SleepRow> {
+    override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean): List<SleepRow> {
         val byKey = HashMap<Pair<Long, Long>, SleepRow>()
         for ((rank, r) in rows) for (s in r.sleep) byKey[rank to s.bedTime] = s
         val winners = HealthIngest.sleepWinners(byKey.map { (k, s) -> SleepCandidate(k.first, s.bedTime, s.wakeupTime, s.finished, s.source) })
@@ -126,7 +126,7 @@ class SqlHealth(val sql: JdbcSql = JdbcSql()) : TestHealth {
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = tables.forEachMinute(from, to, block)
 
-    override fun sleepSessions(from: String, to: String, limit: Int) = tables.sleepSessions(from, to, limit)
+    override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = tables.sleepSessions(from, to, limit, includeSignals)
 
     override fun manualSamples(from: String, to: String, limit: Int) = tables.manualSamples(from, to, limit)
 
@@ -225,6 +225,7 @@ object HealthIngestTest {
             this.kind = kind
             ingestAndQuery(make)
             failures(make)
+            syncScope(make)
             reorderedVersions(make)
             overlappingFiles(make)
         }
@@ -314,6 +315,12 @@ object HealthIngestTest {
         val nap = c(4, 500, 900)
         eq(HealthIngest.sleepWinners(listOf(sleep, nap)), listOf(nap, sleep), "overlap of half the shorter or less is another night")
         eq(HealthIngest.sleepWinners(listOf(c(1, 50, 50), c(2, 50, 50))), listOf(c(2, 50, 50)), "same bed time is the same night")
+        // The imported night is the same night only as the watch record that lost.
+        val kept = c(1, 0, 1000)
+        val lost = c(2, 400, 1400, finished = false)
+        val imported = c(HealthTables.IMPORT_RANK, 850, 1850)
+        eq(HealthIngest.sleepWinners(listOf(imported, lost, kept)), listOf(kept), "an imported night gives way to any watch record of that night")
+        eq(HealthIngest.sleepWinners(listOf(imported, kept)), listOf(kept, imported), "without that record the imported night is another night")
     }
 
     private fun bucketing() {
@@ -449,13 +456,13 @@ object HealthIngestTest {
             api.route("GET", "/api/health/days?from=2025-12-31&to=2026-01-02"),
             """{days:[{date:"2026-01-01",steps:1000,active_calories:15,calories:1800,distance_m:210,resting_hr:null,avg_hr:70,min_hr:60,max_hr:80,
                 avg_spo2:96,min_spo2:95,avg_stress:30,max_stress:40,standing_hours:3,sleep_minutes:480,deep_minutes:100,light_minutes:300,
-                rem_minutes:null,awake_minutes:null}]}""",
+                rem_minutes:null,awake_minutes:null,stress_bands:[1,1,0,0]}]}""",
             "summary wins except its average HR (43), minutes fill gaps, sleep by wakeup day, missing values null",
         )
         json(
             api.route("GET", "/api/health/sleep?from=2026-01-01&to=2026-01-01"),
             """{sessions:[{bed_time:${wake - 8 * 3600},wakeup_time:$wake,tz_offset:3600,finished:true,total_minutes:480,deep_minutes:100,
-                light_minutes:300,rem_minutes:null,awake_minutes:null,quality:null,stages:[{start:${wake - 8 * 3600},kind:light,minutes:300}]}]}""",
+                light_minutes:300,rem_minutes:null,awake_minutes:null,breathing_quality:null,nap:false,wake_count:null,efficiency:null,latency_seconds:null,in_bed_seconds:null,into_bed_time:null,leave_bed_time:null,stages:[{start:${wake - 8 * 3600},kind:light,minutes:300}]}]}""",
             "SLEEP kept over SLEEP_STAGES for the same night",
         )
         json(api.route("GET", "/api/health/samples?from=2026-01-02&to=2026-01-02"),
@@ -473,7 +480,7 @@ object HealthIngestTest {
         val files = (0 until report.getJSONArray("files").length()).map { report.getJSONArray("files").getJSONObject(it) }.associateBy { it.getString("id") }
         json(files[hexOf(unsupported.copyOf(7))],
             """{id:"${hexOf(unsupported.copyOf(7))}",crc32:"%08x",type:activity,subtype:activity_daily,detail:details,version:9,
-                status:unsupported,reason:"Daily details v9",parser_version:3}""".format(MemHealth.crcOf(unsupported)), "unsupported file reported")
+                status:unsupported,reason:"Daily details v9",parser_version:4}""".format(MemHealth.crcOf(unsupported)), "unsupported file reported")
         eq(files[hexOf(broken.copyOf(7))]?.let { it.getString("status") to it.getString("reason") }, "invalid" to "CRC mismatch", "invalid file reported")
         eq(files[todayId]?.getString("crc32"), "%08x".format(MemHealth.crcOf(v2)), "report shows the ingested version")
         eq(files[todayId]?.isNull("reason"), true, "parsed file has null reason")
@@ -538,10 +545,10 @@ object HealthIngestTest {
             api.route("GET", "/api/health/days?from=2026-01-01&to=2026-01-02"),
             """{days:[{date:"2026-01-01",steps:2000,active_calories:15,calories:1800,distance_m:210,resting_hr:null,avg_hr:67,min_hr:60,max_hr:71,
                 avg_spo2:96,min_spo2:95,avg_stress:20,max_stress:30,standing_hours:null,sleep_minutes:470,deep_minutes:100,light_minutes:300,
-                rem_minutes:null,awake_minutes:null},
+                rem_minutes:null,awake_minutes:null,stress_bands:[1,2,0,0]},
                {date:"2026-01-02",steps:null,active_calories:null,calories:null,distance_m:null,resting_hr:null,avg_hr:null,min_hr:null,max_hr:null,
                 avg_spo2:null,min_spo2:null,avg_stress:null,max_stress:null,standing_hours:null,sleep_minutes:400,deep_minutes:100,light_minutes:300,
-                rem_minutes:null,awake_minutes:null}]}""",
+                rem_minutes:null,awake_minutes:null,stress_bands:[0,0,0,0]}]}""",
             "corrupt newest summary keeps its last good version; each night counted once",
         )
         json(api.route("GET", "/api/health/sleep?from=2026-01-01&to=2026-01-02")!!.getJSONArray("sessions").let { a -> JSONArray((0 until a.length()).map { a.getJSONObject(it).getLong("bed_time") }) },
@@ -599,11 +606,11 @@ object HealthIngestTest {
         eq(ingest.runNow { 500 }, 1, "a file that fails does not stop the pass")
         val report = HealthApi(store).route("GET", "/api/health/parse-report")!!.getJSONArray("files")
         eq(report.length() to report.getJSONObject(0).getString("id"), 1 to hexOf(good.copyOf(7)), "the failed file is not reported")
-        json(ingest.status(), """{pending:1,last_error:"Ingest failed: disk I/O error",last_error_at:500}""", "ingest status")
+        json(ingest.status(), """{running:false,pending:1,last_error:"Ingest failed: disk I/O error",last_error_at:500}""", "ingest status")
         eq(ingest.runNow { 600 }, 0, "still failing")
         store.failRaw = null
         eq(ingest.runNow { 700 }, 1, "the next pass after the error clears ingests it")
-        json(ingest.status(), """{pending:0,last_error:"Ingest failed: disk I/O error",last_error_at:600}""", "nothing pending")
+        json(ingest.status(), """{running:false,pending:0,last_error:"Ingest failed: disk I/O error",last_error_at:600}""", "nothing pending")
 
         val throwing = make()
         throwing.add(bad, 100)
@@ -638,5 +645,43 @@ object HealthIngestTest {
         HealthIngest(rebuilt).runNow { 30 }
         eq(snapshot(rebuilt), snapshot(store), "same as a rebuild")
         ingest.shutdown()
+    }
+
+    private fun syncScope(make: () -> TestHealth) {
+        val store = make()
+        val first = details(JAN1_PLUS1, 4, minute(3, 60, 95, 20))
+        val later = details(JAN1_PLUS1 + 86_400, 4, minute(4, 60, 95, 20))
+        val firstId = hexOf(first.copyOf(7))
+        val laterId = hexOf(later.copyOf(7))
+        store.add(first, 100)
+        var captureOnParse = false
+        lateinit var ingest: HealthIngest
+        ingest = HealthIngest(store) { raw ->
+            check(ingest.status().getBoolean("running"), "an automatic processing pass reports running even after a prior error")
+            if (captureOnParse) {
+                captureOnParse = false
+                store.add(later, 200)
+                store.failRaw = laterId
+            }
+            parseHealthFile(raw)
+        }
+        try {
+            store.failRaw = firstId
+            ingest.runNow { 500 }
+            store.failRaw = null
+            captureOnParse = true
+            ingest.sync(setOf(firstId)).get(5, java.util.concurrent.TimeUnit.SECONDS)
+            eq(ingest.status().getInt("pending"), 1, "a capture arriving during processing stays pending without failing the completed sync")
+            ingest.sync(setOf(firstId)).get(5, java.util.concurrent.TimeUnit.SECONDS)
+            eq(store.ingested().containsKey(firstId), true, "an unrelated pending failure and an old error do not fail a sync")
+            val reason = try {
+                ingest.sync(setOf(laterId)).get(5, java.util.concurrent.TimeUnit.SECONDS)
+                null
+            } catch (e: java.util.concurrent.ExecutionException) { e.cause?.message }
+            eq(reason, "Ingest failed: disk I/O error", "a storage failure for this sync still fails it with the current reason")
+            store.failRaw = null
+            ingest.sync(emptySet()).get(5, java.util.concurrent.TimeUnit.SECONDS)
+            eq(ingest.status().getInt("pending"), 0, "a retry also processes previously saved files and ignores stale errors")
+        } finally { ingest.shutdown() }
     }
 }

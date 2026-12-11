@@ -36,8 +36,8 @@ for(const [index,c] of cases.entries()) {
 }
 test('all 50 tool names, descriptions, annotations, arguments and defaults match Python',()=>{
   const original=z.array(z.object({name:z.string(),description:z.string(),kind:z.string(),args:z.array(z.object({name:z.string(),required:z.boolean(),default:z.unknown().optional()}))})).parse(JSON.parse(readFileSync(new URL('./tool-metadata.json',import.meta.url),'utf8')));
-  assert.equal(definitions.length,50);
-  for(const [index,d] of definitions.entries()) {
+  assert.equal(definitions.length,54);
+  for(const [index,d] of definitions.slice(0,original.length).entries()) {
     const old=original[index];assert.equal(d.name,old.name);assert.equal(d.description,old.description);
     assert.deepEqual(d.annotations,{readOnlyHint:old.kind==='READ',destructiveHint:old.kind==='DELETE',openWorldHint:false});
     assert.deepEqual(Object.keys(d.inputSchema.shape),old.args.map(a=>a.name));
@@ -47,6 +47,17 @@ test('all 50 tool names, descriptions, annotations, arguments and defaults match
       if(!a.required) assert.deepEqual(schema.parse(undefined),a.default);
     }
   }
+});
+test('catalog tools validate paging and IDs and call the catalog routes',async()=>{
+  const calls:unknown[][]=[];
+  const tools=createTools(async(...args)=>{calls.push(args);return {ok:true};},handoff);
+  await tools.browse_watch_faces({});await tools.browse_watch_faces({page:2,size:12});
+  await tools.get_catalog_watch_face({face_id:'123'});await tools.install_catalog_watch_face({face_id:'123'});
+  assert.deepEqual(calls,[['watch-faces/catalog?page=1&size=20'],['watch-faces/catalog?page=2&size=12'],['watch-faces/catalog/123'],['watch-faces/catalog/123/install','POST',{}]]);
+  for(const page of [0,1.5,'2',1001]) await assert.rejects(tools.browse_watch_faces({page}),/page must/);
+  for(const size of [0,41,'12']) await assert.rejects(tools.browse_watch_faces({size}),/size must/);
+  for(const name of ['get_catalog_watch_face','install_catalog_watch_face']) await assert.rejects(tools[name]({face_id:'../status'}),/face_id must/);
+  assert.equal(calls.length,4);
 });
 test('rounding matches Python for ties, binary floats, negative values and midnight',()=>{
   for(const [value,digits,expected] of [[2.5,0,2],[3.5,0,4],[-2.5,0,-2],[2.675,2,2.67],[0.15,1,0.1],[0.25,1,0.2],[1.25,1,1.2],[-1.25,1,-1.2],[123.455,2,123.45]]) assert.equal(round(value,digits),expected);
@@ -61,9 +72,9 @@ test('notes and watch tool routes retain defaults, omitted fields and handoff re
   const tools=createTools(async(path,method='GET',data)=>{calls.push([path,method,data??null]);return {ok:true};},{takeOver:async()=>({connected:true}),release:async()=>({released:true})});
   await tools.list_notes({});await tools.create_note({title:'Example'});await tools.create_note({title:'Example',body:'Body',watch_title:'Short',send_to_watch:true});
   await tools.update_note({note_id:'42',done:false,body:'',title:null,send_to_watch:false});await tools.delete_note({note_id:'42'});
-  await tools.read_watch_reminders({});await tools.sync_watch_notes({});
+  await tools.read_watch_reminders({});await tools.sync_watch({});
   assert.deepEqual(await tools.connect_watch({}),{connected:true});assert.deepEqual(await tools.disconnect_watch({}),{released:true});
-  assert.deepEqual(calls,[['notes','GET',null],['notes','POST',{title:'Example',body:'',watch_enabled:false}],['notes','POST',{title:'Example',body:'Body',watch_title:'Short',watch_enabled:true}],['notes/42','PATCH',{body:'',done:false,watch_enabled:false}],['notes/42','DELETE',{}],['watch/reminders','GET',null],['watch/sync','POST',{}]]);
+  assert.deepEqual(calls,[['notes','GET',null],['notes','POST',{title:'Example',body:'',watch_enabled:false}],['notes','POST',{title:'Example',body:'Body',watch_title:'Short',watch_enabled:true}],['notes/42','PATCH',{body:'',done:false,watch_enabled:false}],['notes/42','DELETE',{}],['watch/reminders','GET',null],['sync','POST',{}]]);
 });
 test('Python full-match validation rejects trailing newlines before calling the phone',async()=>{
   const tools=createTools(async()=>{assert.fail('invalid inputs must not call the phone');},handoff);
@@ -127,7 +138,7 @@ test('MCP lists tools and returns the Python dict envelope and error text',async
   const server=createServer(tools),client=new Client({name:'test',version:'1'});
   try {
     await server.connect(a);await client.connect(b);
-    const list=await client.listTools();assert.equal(list.tools.length,50);
+    const list=await client.listTools();assert.equal(list.tools.length,54);
     const result=await client.callTool({name:'watch_status',arguments:{}});
     assert.deepEqual(result.structuredContent,{ok:true});assert.deepEqual(result.content,[{type:'text',text:JSON.stringify({ok:true},null,2)}]);
     const error=await client.callTool({name:'sync_watch_time',arguments:{}});assert.equal(error.isError,true);
@@ -137,6 +148,16 @@ test('MCP lists tools and returns the Python dict envelope and error text',async
 test('native TypeScript entry point starts over stdio without contacting a phone',async()=>{
   const transport=new StdioClientTransport({command:process.execPath,args:[new URL('../server/main.ts',import.meta.url).pathname],stderr:'pipe'});
   const client=new Client({name:'stdio-test',version:'1'});
-  try {await client.connect(transport);assert.equal((await client.listTools()).tools.length,50);}
+  try {await client.connect(transport);assert.equal((await client.listTools()).tools.length,54);}
   finally {await client.close();}
+});
+
+test('sleep detail and score tools validate dates and preserve API results',async()=>{
+  const calls:string[]=[];
+  const tools=createTools(async path=>{calls.push(path);return {score:88};},handoff);
+  assert.deepEqual(await tools.health_sleep_night({date:'2026-01-02'}),{score:88});
+  await tools.health_sleep_scores({start_date:'2026-01-01',end_date:'2026-01-07'});
+  assert.deepEqual(calls,['health/sleep/night?date=2026-01-02','health/sleep/scores?from=2026-01-01&to=2026-01-07']);
+  await assert.rejects(tools.health_sleep_night({date:'2026-02-30'}));
+  await assert.rejects(tools.health_sleep_scores({start_date:'2026-01-07',end_date:'2026-01-01'}));
 });

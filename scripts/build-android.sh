@@ -33,7 +33,8 @@ rm -rf "$build/dex"
 mkdir -p "$build/dex"
 # -no-jdk: java.* resolves against android.jar, so APIs missing on Android fail at compile time.
 kotlinc -no-jdk -no-reflect -jvm-target 17 -Werror -classpath "$android_jar" -d "$build/classes.jar" "$root"/android/src/local/hyprwatch/*.kt
-"$bt/aapt2" link -o "$build/unsigned.apk" -I "$android_jar" --manifest "$root/android/AndroidManifest.xml" -A "$root/android/assets" --proguard "$build/manifest-rules.pro"
+"$bt/aapt2" compile --dir "$root/android/res" -o "$build/resources.zip"
+"$bt/aapt2" link -o "$build/unsigned.apk" -I "$android_jar" --manifest "$root/android/AndroidManifest.xml" -A "$root/android/assets" --proguard "$build/manifest-rules.pro" "$build/resources.zip"
 # R8 shrinks kotlin-stdlib to what the app uses; manifest components come from aapt2's rules.
 "$jdk/bin/java" -cp "$bt/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 26 --no-data-resources --lib "$android_jar" \
  --pg-conf "$root/android/proguard-rules.pro" --pg-conf "$build/manifest-rules.pro" --pg-map-output "$build/mapping.txt" \

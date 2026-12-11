@@ -432,7 +432,7 @@ class HealthConnectExport(
         return HealthConnectMap.records(
             minutes,
             source.manualSamples(date, date, HealthApi.MAX_SAMPLES),
-            source.sleepSessions(date, date, HealthApi.MAX_SLEEP_SESSIONS),
+            source.sleepSessions(date, date, HealthApi.MAX_SLEEP_SESSIONS, includeSignals = false),
             source.workouts(date, date, HealthApi.MAX_WORKOUTS),
             source.dailySummaries(date, date),
         )

@@ -21,7 +21,7 @@ class HealthApi(private val source: Source) {
         fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit)
 
         /** Nights by wakeup day; at most [limit] rows. */
-        fun sleepSessions(from: String, to: String, limit: Int): List<SleepRow>
+        fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean = true): List<SleepRow>
 
         fun manualSamples(from: String, to: String, limit: Int): List<ManualRow>
 
@@ -42,6 +42,8 @@ class HealthApi(private val source: Source) {
             "/api/health/days" -> days(only(query, RANGE))
             "/api/health/series" -> series(only(query, RANGE + setOf("metric", "bucket")))
             "/api/health/sleep" -> sleep(only(query, RANGE))
+            "/api/health/sleep/night" -> sleepNight(only(query, setOf("date")))
+            "/api/health/sleep/scores" -> sleepScores(only(query, RANGE))
             "/api/health/samples" -> samples(only(query, RANGE))
             "/api/health/workouts" -> workouts(only(query, RANGE))
             "/api/health/parse-report" -> {
@@ -56,7 +58,7 @@ class HealthApi(private val source: Source) {
         val (from, to) = range(q)
         val minutes = TreeMap<String, DayAccumulator>()
         source.forEachMinute(from, to) { m -> minutes.getOrPut(m.date) { DayAccumulator() }.add(m) }
-        val sleep = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1)
+        val sleep = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1, includeSignals = false)
         if (sleep.size > MAX_SLEEP_SESSIONS) throw IllegalArgumentException(tooMany("sleep sessions", MAX_SLEEP_SESSIONS))
         val days = JSONArray()
         for (d in mergeDays(source.dailySummaries(from, to), minutes, sleep)) days.put(d)
@@ -86,11 +88,89 @@ class HealthApi(private val source: Source) {
 
     private fun sleep(q: Map<String, String>): JSONObject {
         val (from, to) = range(q)
-        val rows = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1)
+        val rows = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1, includeSignals = false)
         if (rows.size > MAX_SLEEP_SESSIONS) throw IllegalArgumentException(tooMany("sleep sessions", MAX_SLEEP_SESSIONS))
         val a = JSONArray()
         for (s in rows) a.put(sleepJson(s))
         return JSONObject().put("sessions", a)
+    }
+
+    private fun sleepRows(from: String, to: String, includeSignals: Boolean = false): List<SleepRow> {
+        val rows = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1, includeSignals)
+        require(rows.size <= MAX_SLEEP_SESSIONS) { tooMany("sleep sessions", MAX_SLEEP_SESSIONS) }
+        return rows
+    }
+
+    private fun sleepScores(q: Map<String, String>): JSONObject {
+        val (from, to) = range(q)
+        val prior = LocalDate.parse(from).minusDays(1).toString()
+        val days = sleepRows(prior, to).groupBy { it.date }
+        val points = JSONArray()
+        for ((date, rows) in days.toSortedMap()) {
+            if (date < from) continue
+            val night = SleepScoring.night(rows)
+            val previous = SleepScoring.night(days[LocalDate.parse(date).minusDays(1).toString()] ?: emptyList())
+            points.put(JSONObject().put("date", date).putOrNull("score", night?.let { scoreJson(SleepScoring.score(it, previous)) })
+                .putOrNull("total_minutes", night?.totalMinutes).putOrNull("deep_minutes", night?.deepMinutes)
+                .putOrNull("light_minutes", night?.lightMinutes).putOrNull("rem_minutes", night?.remMinutes)
+                .putOrNull("awake_minutes", night?.awakeMinutes))
+        }
+        return JSONObject().put("nights", points)
+    }
+
+    private fun sleepNight(q: Map<String, String>): JSONObject {
+        val date = date(q, "date")
+        val day = date.toString()
+        val rows = sleepRows(date.minusDays(1).toString(), day, includeSignals = true)
+        val today = rows.filter { it.date == day }
+        val sessions = today.filter { !it.nap }.sortedBy { it.bedTime }
+        val naps = JSONArray(today.filter { it.nap }.map(::sleepJson))
+        if (sessions.isEmpty()) return JSONObject().put("date", day).put("night", JSONObject.NULL).put("naps", naps)
+        val main = SleepScoring.night(sessions)
+        val previous = SleepScoring.night(rows.filter { it.date == date.minusDays(1).toString() })
+        val bed = sessions.first().bedTime
+        val wake = sessions.maxOf { it.wakeupTime }
+        val signals = sessions.flatMap { it.signals }.toMutableList()
+        val missingKinds = listOf("heart_rate", "spo2").filter { kind -> signals.none { it.kind == kind } }
+        if (missingKinds.isNotEmpty()) source.forEachMinute(HealthIngest.localDate(bed, sessions.first().tzOffset), day) { m ->
+            if (sessions.any { m.time >= it.bedTime && m.time < it.wakeupTime }) {
+                if ("heart_rate" in missingKinds) m.heartRate?.let { signals.add(SleepSignal(m.time, "heart_rate", it.toDouble())) }
+                if ("spo2" in missingKinds) m.spo2?.let { signals.add(SleepSignal(m.time, "spo2", it.toDouble())) }
+            }
+        }
+        val stages = sessions.flatMap { it.stages }.sortedBy { it.start }
+        val totals = JSONObject()
+        var tracked = 0
+        for (kind in listOf("deep", "light", "rem", "awake")) {
+            val value = sum(sessions) { when (kind) { "deep" -> it.deepMinutes; "light" -> it.lightMinutes; "rem" -> it.remMinutes; else -> it.awakeMinutes } }
+                ?: stages.filter { it.kind == kind }.takeIf { it.isNotEmpty() }?.sumOf { it.minutes }
+            totals.putOrNull(kind, value)
+            tracked += value ?: 0
+        }
+        val percentages = JSONObject()
+        for (kind in listOf("deep", "light", "rem", "awake")) percentages.putOrNull(kind,
+            if (totals.isNull(kind) || tracked == 0) null else Math.round(totals.getInt(kind) * 1000.0 / tracked) / 10.0)
+        val series = JSONObject()
+        for (kind in listOf("heart_rate", "spo2", "hrv", "snore")) {
+            val values = signals.filter { it.kind == kind }.distinctBy { it.time }.sortedBy { it.time }
+            series.put(kind, JSONObject().put("points", JSONArray(values.map { JSONObject().put("t", it.time).put("value", it.value) }))
+                .putOrNull("min", values.minOfOrNull { it.value }).putOrNull("max", values.maxOfOrNull { it.value })
+                .putOrNull("avg", values.takeIf { it.isNotEmpty() }?.let { Math.round(it.map { v -> v.value }.average() * 10) / 10.0 }))
+        }
+        val night = JSONObject().put("bed_time", bed).put("wakeup_time", wake).put("tz_offset", sessions.first().tzOffset)
+            .put("finished", sessions.all { it.finished }).putOrNull("total_minutes", sum(sessions) { it.totalMinutes })
+            .put("stage_totals", totals).put("stage_percentages", percentages)
+            .put("wake_count", sessions.sumOf { it.wakeCount ?: it.stages.withIndex().count { (i, st) -> st.kind == "awake" && i > 0 && it.stages[i - 1].kind != "awake" } })
+            .putOrNull("score", main?.let { scoreJson(SleepScoring.score(it, previous)) })
+            .put("stages", JSONArray(stages.map { JSONObject().put("start", it.start).put("end", it.start + it.minutes * 60L).put("kind", it.kind).put("minutes", it.minutes) }))
+            .put("signals", series).put("sessions", JSONArray(sessions.map(::sleepJson)))
+        return JSONObject().put("date", day).put("night", night).put("naps", naps)
+    }
+
+    private fun scoreJson(score: SleepScore?): JSONObject? = score?.let {
+        JSONObject().put("total", it.total).put("band", it.band).put("table_version", 1).put("sleep_minutes", it.sleepMinutes).put("duration_multiplier", it.durationMultiplier)
+            .put("factors", JSONArray(it.factors.map { f -> JSONObject().put("key", f.key).put("points", f.points)
+                .putOrNull("value", f.value).put("assumed", f.assumed).put("contribution", f.points * it.durationMultiplier) }))
     }
 
     private fun samples(q: Map<String, String>): JSONObject {
@@ -141,6 +221,7 @@ class HealthApi(private val source: Source) {
         private val hr = Stat()
         private val spo2 = Stat()
         private val stress = Stat()
+        private val stressBands = IntArray(4)
 
         fun add(m: MinuteRow) {
             m.steps?.let { steps = (steps ?: 0) + it }
@@ -149,12 +230,13 @@ class HealthApi(private val source: Source) {
             hr.add(m.heartRate)
             spo2.add(m.spo2)
             stress.add(m.stress)
+            m.stress?.takeIf { it in 0..100 }?.let { stressBands[when { it <= 25 -> 0; it <= 50 -> 1; it <= 80 -> 2; else -> 3 }]++ }
         }
 
         fun toJson(date: String): JSONObject = dayJson(date).putOrNull("steps", steps).putOrNull("active_calories", activeCalories).putOrNull("distance_m", distance)
             .putOrNull("avg_hr", hr.avg()).putOrNull("min_hr", hr.min).putOrNull("max_hr", hr.max)
             .putOrNull("avg_spo2", spo2.avg()).putOrNull("min_spo2", spo2.min)
-            .putOrNull("avg_stress", stress.avg()).putOrNull("max_stress", stress.max)
+            .putOrNull("avg_stress", stress.avg()).putOrNull("max_stress", stress.max).put("stress_bands", JSONArray(stressBands.toList()))
     }
 
     private class Stat {
@@ -251,7 +333,7 @@ class HealthApi(private val source: Source) {
          */
         fun mergeDays(summaries: List<DailyRow>, minutes: Map<String, DayAccumulator>, sleep: List<SleepRow>): List<JSONObject> {
             val byDate = summaries.associateBy { it.date }
-            val nights = sleep.groupBy { it.date }
+            val nights = sleep.filter { !it.nap }.groupBy { it.date }
             val dates = (byDate.keys + minutes.keys + nights.keys).toSortedSet()
             return dates.map { date ->
                 val j = minutes[date]?.toJson(date) ?: dayJson(date)
@@ -283,7 +365,7 @@ class HealthApi(private val source: Source) {
         private fun dayJson(date: String): JSONObject {
             val j = JSONObject().put("date", date)
             for (f in DAY_FIELDS) j.put(f, JSONObject.NULL)
-            return j
+            return j.put("stress_bands", JSONArray(listOf(0, 0, 0, 0)))
         }
 
         fun sleepJson(s: SleepRow): JSONObject {
@@ -291,7 +373,10 @@ class HealthApi(private val source: Source) {
             for (st in s.stages) stages.put(JSONObject().put("start", st.start).put("kind", st.kind).put("minutes", st.minutes))
             return JSONObject().put("bed_time", s.bedTime).put("wakeup_time", s.wakeupTime).put("tz_offset", s.tzOffset).put("finished", s.finished)
                 .putOrNull("total_minutes", s.totalMinutes).putOrNull("deep_minutes", s.deepMinutes).putOrNull("light_minutes", s.lightMinutes)
-                .putOrNull("rem_minutes", s.remMinutes).putOrNull("awake_minutes", s.awakeMinutes).putOrNull("quality", s.quality).put("stages", stages)
+                .putOrNull("rem_minutes", s.remMinutes).putOrNull("awake_minutes", s.awakeMinutes).putOrNull("breathing_quality", s.breathingQuality).put("nap", s.nap).put("stages", stages)
+                .putOrNull("wake_count", s.wakeCount).putOrNull("efficiency", s.efficiency).putOrNull("latency_seconds", s.latencySeconds)
+                .putOrNull("in_bed_seconds", s.inBedSeconds).putOrNull("into_bed_time", s.intoBedTime).putOrNull("leave_bed_time", s.leaveBedTime)
+
         }
 
         /** JSONObject.put drops the key for a Kotlin null; the API spells missing values as JSON null. */

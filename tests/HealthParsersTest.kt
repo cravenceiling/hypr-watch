@@ -96,6 +96,7 @@ object HealthParsersTest {
         workoutSummaries()
         dailyDetails()
         sleep()
+        sleepRepairs()
         layoutErrors()
         recordCaps()
         robustness()
@@ -656,10 +657,11 @@ object HealthParsersTest {
             .raw(stagePacket(bed, 16, summary16))
             .bytes()
         val expected = SleepSession(
-            bedTime = bed, wakeupTime = wake, tzOffsetSeconds = 3600, finished = true, intoBedTime = null, sleepQuality = null,
+            bedTime = bed, wakeupTime = wake, tzOffsetSeconds = 3600, finished = true, intoBedTime = null, breathingQuality = null,
             totalMinutes = 75, deepMinutes = 45, lightMinutes = 30, remMinutes = 0, awakeMinutes = 0,
             stages = listOf(SleepStage(bed, SleepStageKind.LIGHT, 1, 30), SleepStage(bed + 1800, SleepStageKind.DEEP, 2, 45)),
-            stagesDropped = false,
+            stagesDropped = false, wakeCount = 2,
+            signals = listOf(SleepSignal(bed, "heart_rate", 60.0), SleepSignal(bed + 60, "heart_rate", 61.0), SleepSignal(bed + 120, "heart_rate", 62.0)),
         )
         parsed<HealthData.Sleep>(file(v2, body), "sleep v2")?.let { eq(it.sessions, listOf(expected), "sleep v2 session") }
 
@@ -667,19 +669,22 @@ object HealthParsersTest {
         val cut = body.copyOfRange(0, body.size - 3)
         parsed<HealthData.Sleep>(file(v2, cut), "sleep v2 cut")?.let {
             eq(it.sessions, listOf(expected.copy(totalMinutes = null, deepMinutes = null, lightMinutes = null, remMinutes = null,
-                awakeMinutes = null, stages = emptyList(), stagesDropped = true)), "sleep v2 truncated stages dropped")
+                awakeMinutes = null, stages = emptyList(), stagesDropped = true, wakeCount = null)), "sleep v2 truncated stages dropped")
         }
 
         val v5 = id(bed, 0, 5, HealthFileType.ACTIVITY, 8, HealthDetailType.SUMMARY)
-        val v5Body = Le().u8(0x10).u8(0).u8(0).i32(bed).i32(wake).u8(80).raw(ByteArray(9)).i32(bed - 1800).i32(wake).bytes()
+        val v5Body = Le().u8(0xE3).u8(0).u8(0).i32(bed).i32(wake).u8(80).raw(ByteArray(9)).i32(bed - 1800).i32(wake).bytes()
         parsed<HealthData.Sleep>(file(v5, v5Body), "sleep v5")?.let {
-            eq(it.sessions, listOf(SleepSession(bed, wake, 0, false, bed - 1800, 80, null, null, null, null, null, emptyList(), false)), "sleep v5 session")
+            eq(it.sessions, listOf(SleepSession(bed, wake, 0, false, bed - 1800, 80, null, null, null, null, null, emptyList(), false, leaveBedTime = wake)), "sleep v5 session")
         }
         val v6 = id(bed, 0, 6, HealthFileType.ACTIVITY, 8, HealthDetailType.SUMMARY)
-        check(parseHealthFile(file(v6, v5Body)) is HealthParseResult.Unsupported, "sleep v6 unsupported")
+        check(parseHealthFile(file(v6, v5Body)) is HealthParseResult.Invalid, "short v6 header invalid")
         // HR block count runs past the end of the file.
         val badCount = Le().u8(0x10).u8(0).i32(bed).i32(wake).u16(60).u16(500).i32(bed).raw(ByteArray(4)).bytes()
-        invalid(file(v2, badCount), "Truncated: need 500 bytes at 26, have 4", "sleep HR block overrun invalid")
+        parsed<HealthData.Sleep>(file(v2, badCount), "sleep HR block overrun")?.sessions?.single()?.let {
+            eq(it.bedTime to it.wakeupTime, bed to wake, "bad assist count keeps header times")
+            eq(it.signals.size, 0, "bad assist count drops signals")
+        }
 
         // SLEEP_STAGES (0x03) v2.
         val st = id(bed, 4, 2, HealthFileType.ACTIVITY, 3, HealthDetailType.DETAILS)
@@ -694,6 +699,126 @@ object HealthParsersTest {
         invalid(file(st, stBody + byteArrayOf(1, 2)), "Truncated: need 4 bytes at 47, have 2", "sleep stages partial record invalid")
         val st1 = id(bed, 4, 1, HealthFileType.ACTIVITY, 3, HealthDetailType.DETAILS)
         check(parseHealthFile(file(st1, stBody)) is HealthParseResult.Unsupported, "sleep stages v1 unsupported")
+    }
+
+    private fun sleepRepairs() {
+        val bed = 1_700_000_000L
+        fun summary(index: Int, total: Int) = Le().u8(index shl 4).be16(total).be16(0).be16(total).be16(0).be16(0).u8(4).u8(0).bytes()
+        val v2 = id(bed, 0, 2, HealthFileType.ACTIVITY, 8, HealthDetailType.DETAILS)
+        val second = bed + 4 * 3600
+        val body = Le().u8(0).u8(1).i32(bed).i32(second + 3600)
+            .raw(stagePacket(bed + 60, 16, summary(0, 120)))
+            .raw(stagePacket(bed, 17, Le().be16(0x1000 or 120).bytes()))
+            .raw(stagePacket(second, 16, summary(1, 60)))
+            .raw(stagePacket(second, 17, Le().be16(0x1000 or 60).bytes())).bytes()
+        parsed<HealthData.Sleep>(file(v2, body), "separate sleep indices")?.let {
+            eq(it.sessions.map { n -> n.bedTime to n.wakeupTime }, listOf(bed to bed + 7200, second to second + 3600), "two sessions retain the wake gap")
+            eq(it.sessions.map { n -> n.totalMinutes }, listOf(120, 60), "each index keeps its summary")
+            eq(it.sessions.first().stages, listOf(SleepStage(bed, SleepStageKind.LIGHT, 1, 120)), "first split retains snapshot before its summary")
+        }
+        val rewrite = stages17(1 to 40, 2 to 50, 3 to 20, 1 to 40)
+        val packets = Le().raw(stagePacket(bed, 16, summary(1, 90)))
+            .raw(stagePacket(bed, 17, stages17(1 to 90)))
+            .raw(stagePacket(bed + 3600, 17, stages17(2 to 30)))
+            .raw(stagePacket(bed, 16, summary(1, 150)))
+            .raw(stagePacket(bed, 17, rewrite)).bytes()
+        val header = Le().u8(0).u8(1).i32(bed).i32(bed + 9000).bytes()
+        for ((first, last) in listOf(bed to bed, bed + 60 to bed + 60, bed + 9000 to bed + 9000,
+            bed to bed + 60, bed + 60 to bed + 9000)) {
+            val payload = header + stagePacket(first, 16, summary(0, 120)) + stagePacket(bed, 17, rewrite) +
+                stagePacket(last, 16, summary(1, 150))
+            parsed<HealthData.Sleep>(file(v2, payload), "ambiguous split timestamps")?.let {
+                eq(it.sessions.map { n -> n.bedTime to n.wakeupTime }, listOf(bed to bed + 9000), "ambiguous split keeps one header-bounded session")
+                eq(it.sessions.single().totalMinutes, 150, "ambiguous split keeps last summary")
+                eq(it.sessions.single().stages.map { st -> st.durationMinutes }, listOf(40, 50, 20, 40), "ambiguous split keeps all snapshots")
+            }
+        }
+        for (wake in listOf(bed, bed - 60)) {
+            val payload = Le().u8(0).u8(1).i32(bed).i32(wake).bytes() + stagePacket(bed, 16, summary(0, 0))
+            parsed<HealthData.Sleep>(file(v2, payload), "non-positive sleep interval")?.let {
+                eq(it.sessions.size, 0, "non-positive sleep interval omitted")
+            }
+        }
+        val zeroSplit = header + stagePacket(bed + 60, 16, summary(0, 0)) + stagePacket(bed + 120, 16, summary(1, 0))
+        parsed<HealthData.Sleep>(file(v2, zeroSplit), "zero-length split summaries")?.let {
+            eq(it.sessions.size, 0, "zero-length split sessions omitted")
+        }
+        parsed<HealthData.Sleep>(file(v2, header + packets), "stream rewrite order")?.sessions?.single()?.let {
+            eq(it.stages.map { st -> st.kind to st.durationMinutes }, listOf(SleepStageKind.LIGHT to 40, SleepStageKind.DEEP to 50,
+                SleepStageKind.REM to 20, SleepStageKind.LIGHT to 40), "full rewrite after partial snapshot wins")
+        }
+        for (time in listOf(bed - 60, bed + 60, bed + 9000, bed + 9060)) {
+            val payload = header + stagePacket(bed, 17, rewrite) + stagePacket(time, 16, summary(1, 150))
+            parsed<HealthData.Sleep>(file(v2, payload), "single summary timestamp")?.sessions?.single()?.let {
+                eq(it.bedTime to it.wakeupTime, bed to bed + 9000, "single summary keeps header times")
+                eq(it.stages.map { st -> st.durationMinutes }, listOf(40, 50, 20, 40), "single summary keeps all snapshots")
+            }
+        }
+        val outside = header + stagePacket(bed, 16, summary(0, 120)) + stagePacket(bed, 17, rewrite) +
+            stagePacket(bed + 9060, 16, summary(1, 150))
+        parsed<HealthData.Sleep>(file(v2, outside), "unbounded split summary")?.sessions?.single()?.let {
+            eq(it.bedTime to it.wakeupTime, bed to bed + 9000, "unbounded split keeps header times")
+            eq(it.totalMinutes, 150, "unbounded split keeps last summary")
+        }
+        val signalHeader = Le().u8(0x10).u8(1).i32(bed).i32(bed + 9000).bytes()
+        for (count in listOf(MAX_MANUAL_SAMPLES + 1, 32768)) {
+            val signal = Le().u16(1).u16(count).i32(bed).raw(ByteArray(count) { 60 }).bytes()
+            val payload = signalHeader + signal + stagePacket(bed, 16, summary(1, 150)) + stagePacket(bed, 17, rewrite)
+            parsed<HealthData.Sleep>(file(v2, payload), "large assist series")?.sessions?.single()?.let {
+                eq(it.signals.size, minOf(MAX_MANUAL_SAMPLES, 9000), "assist cap does not reject night")
+                eq(it.totalMinutes, 150, "assist cap keeps summary")
+                eq(it.stages.size, 4, "assist cap keeps stages")
+            }
+        }
+        val badSignal = Le().u16(60).u16(65535).i32(bed).bytes()
+        parsed<HealthData.Sleep>(file(v2, signalHeader + badSignal + stagePacket(bed, 16, summary(1, 150)) + stagePacket(bed, 17, rewrite)),
+            "truncated assist recovery")?.sessions?.single()?.let {
+            eq(it.signals.size, 0, "bad assist dropped")
+            eq(it.totalMinutes, 150, "bad assist keeps summary")
+            eq(it.stages.size, 4, "bad assist keeps stages")
+        }
+        val v5 = id(bed, 0, 5, HealthFileType.ACTIVITY, 8, HealthDetailType.SUMMARY)
+        val fixed = Le().u8(0xFF).u8(0xE0).u8(1).i32(bed).i32(bed + 3600)
+            .u8(88).u8(90).i32(600).i32(4200).i32(bed - 600).i32(bed + 3600)
+            .u16(60).u16(2).i32(bed).u8(58).u8(0)
+            .u16(120).u16(2).i32(bed).u8(97).u8(98)
+            .u16(60).u16(1).i32(bed).i32(32).bytes()
+        parsed<HealthData.Sleep>(file(v5, fixed), "v5 validity flags")?.sessions?.single()?.let {
+            eq(it.breathingQuality, 88, "v5 breathing quality bit 2")
+            eq(it.efficiency, 90, "v5 efficiency")
+            eq(it.latencySeconds, 600L, "v5 latency")
+            eq(it.signals.map { v -> v.kind to v.value }, listOf("heart_rate" to 58.0, "spo2" to 97.0, "spo2" to 98.0, "snore" to 32.0), "v5 assist series aligned and zero omitted")
+        }
+        val v6 = id(bed, 0, 6, HealthFileType.ACTIVITY, 8, HealthDetailType.SUMMARY)
+        val six = Le().u8(0xFF).u8(0xFF).u8(0xFE).u8(1).i32(bed).i32(bed + 3600)
+            .u8(82).u8(91).i32(300).i32(3900).i32(bed - 300).i32(bed + 3600)
+            .raw(ByteArray(24))
+            .u16(60).u16(1).i32(bed).u8(57)
+            .u16(60).u16(1).i32(bed).u8(98)
+            .u16(60).u16(1).i32(bed).u16(255)
+            .u16(60).u16(0)
+            .raw(stagePacket(bed, 16, summary(0, 60)))
+            .raw(stagePacket(bed, 17, Le().be16(0x1000 or 60).bytes()))
+            .raw(stagePacket(bed, 10, byteArrayOf(1, 2, 3))).bytes()
+        parsed<HealthData.Sleep>(file(v6, six), "v6 assist layout")?.sessions?.single()?.let {
+            eq(it.signals.map { v -> v.kind to v.value }, listOf("heart_rate" to 57.0, "spo2" to 98.0, "hrv" to 255.0), "v6 HRV series does not shift stage packets")
+            eq(it.respirationPackets, listOf(SleepPacket(bed, 10, "010203")), "respiration bytes retained without guessed units")
+        }
+        val nap = id(bed, 0, 2, HealthFileType.ACTIVITY, 2, HealthDetailType.DETAILS)
+        val naps = Le().u8(0x80).u16(45).i32(bed).u8(3).i32(bed + 1800).u8(0)
+            .i32(second).u8(2).i32(second + 900).u8(0).bytes()
+        val err = System.err
+        val log = ByteArrayOutputStream()
+        try {
+            System.setErr(java.io.PrintStream(log))
+            parsed<HealthData.Sleep>(file(nap, Le().u8(0x80).u16(30).i32(bed).u8(3).bytes()), "unfinished nap")?.let {
+                eq(it.sessions.size, 0, "unfinished nap omitted")
+            }
+        } finally { System.setErr(err) }
+        check(log.toString().contains("dropped unfinished nap"), "unfinished nap is logged")
+        parsed<HealthData.Sleep>(file(nap, naps), "daytime sleep")?.let {
+            eq(it.sessions.map { n -> n.nap to n.totalMinutes }, listOf(true to 30, true to 15), "naps split at NOT_SLEEP")
+        }
     }
 
     // ---- layout errors ----
@@ -885,7 +1010,7 @@ object HealthParsersTest {
             .bytes()
         parsed<HealthData.Sleep>(file(id, body), "rw5a sleep")?.let {
             eq(it.sessions, listOf(SleepSession(
-                bedTime = bed, wakeupTime = wake, tzOffsetSeconds = -18000, finished = true, intoBedTime = null, sleepQuality = null,
+                bedTime = bed, wakeupTime = wake, tzOffsetSeconds = -18000, finished = true, intoBedTime = null, breathingQuality = null,
                 totalMinutes = 150, deepMinutes = 50, lightMinutes = 80, remMinutes = 20, awakeMinutes = 10,
                 stages = listOf(
                     SleepStage(bed, SleepStageKind.LIGHT, 1, 40),
@@ -894,7 +1019,10 @@ object HealthParsersTest {
                     SleepStage(bed + 100 * 60, SleepStageKind.REM, 3, 20),
                     SleepStage(bed + 120 * 60, SleepStageKind.LIGHT, 1, 40),
                 ),
-                stagesDropped = false,
+                stagesDropped = false, wakeCount = 0,
+                signals = listOf(SleepSignal(bed, "heart_rate", 58.0), SleepSignal(bed + 60, "heart_rate", 57.0), SleepSignal(bed + 120, "heart_rate", 60.0),
+                    SleepSignal(bed, "spo2", 97.0), SleepSignal(bed + 300, "spo2", 98.0)),
+                respirationPackets = listOf(SleepPacket(bed, 1, "50524f"), SleepPacket(bed, 10, "00000000")),
             )), "rw5a sleep: last snapshot wins, isAwake 1 is finished")
         }
     }

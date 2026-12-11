@@ -3,6 +3,7 @@ package local.hyprwatch
 import org.json.JSONObject
 import java.time.LocalDate
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -50,15 +51,24 @@ data class SleepRow(
     val wakeupTime: Long,
     val tzOffset: Int,
     val finished: Boolean,
-    val quality: Int?,
+    val breathingQuality: Int?,
     val totalMinutes: Int?,
     val deepMinutes: Int?,
     val lightMinutes: Int?,
     val remMinutes: Int?,
     val awakeMinutes: Int?,
     val stages: List<SleepStageRow>,
-    /** [HealthIngest.SOURCE_SLEEP] or [HealthIngest.SOURCE_SLEEP_STAGES]. */
+    /** [HealthIngest.SOURCE_SLEEP], [HealthIngest.SOURCE_SLEEP_STAGES] or [HealthIngest.SOURCE_IMPORT]. */
     val source: Int,
+    val nap: Boolean = false,
+    val wakeCount: Int? = null,
+    val signals: List<SleepSignal> = emptyList(),
+    val respirationPackets: List<SleepPacket> = emptyList(),
+    val efficiency: Int? = null,
+    val latencySeconds: Long? = null,
+    val inBedSeconds: Long? = null,
+    val intoBedTime: Long? = null,
+    val leaveBedTime: Long? = null,
 ) {
     /** A night belongs to the day the user woke up. */
     val date: String get() = HealthIngest.localDate(wakeupTime, tzOffset)
@@ -144,6 +154,9 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     @Volatile
     private var lastErrorAt: Long? = null
 
+    @Volatile
+    private var running = false
+
     /** Queues one pass over files not yet ingested; requests made while a pass is queued coalesce. */
     fun request() {
         if (stopped || !queued.compareAndSet(false, true)) return
@@ -151,6 +164,13 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
             queued.set(false)
             passed(runNow())
         }
+    }
+
+    /** Runs after earlier passes so a completed sync is already visible in the read API. */
+    fun sync(ids: Set<String>): Future<*> = executor.submit {
+        var error: String? = null
+        passed(runNow(onError = { id, message -> if (id in ids) error = message }))
+        check(error == null) { error!! }
     }
 
     /** Drops every ingest mark so the next pass parses all raw files again. */
@@ -180,22 +200,28 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     }
 
     /** One synchronous pass; returns how many files were ingested. Call only from the executor or tests. */
-    fun runNow(clock: () -> Long = { System.currentTimeMillis() / 1000 }): Int {
-        var n = 0
-        for (versions in pending(store.versions(), store.ingested(), PARSER_VERSION)) {
-            if (stopped) break
-            val newest = versions[0]
-            try {
-                val (rows, outcome) = latestParsed(versions)
+    fun runNow(onError: (String, String) -> Unit = { _, _ -> }, clock: () -> Long = { System.currentTimeMillis() / 1000 }): Int {
+        running = true
+        try {
+            var n = 0
+            for (versions in pending(store.versions(), store.ingested(), PARSER_VERSION)) {
                 if (stopped) break
-                store.replace(newest.idHex, IngestMark(newest.crc, PARSER_VERSION, versions.size), rows, outcome, clock())
-                n++
-            } catch (e: Exception) {
-                // A storage error may pass, so the id stays pending for the next pass.
-                failed(e, clock())
+                val newest = versions[0]
+                try {
+                    val (rows, outcome) = latestParsed(versions)
+                    if (stopped) break
+                    store.replace(newest.idHex, IngestMark(newest.crc, PARSER_VERSION, versions.size), rows, outcome, clock())
+                    n++
+                } catch (e: Exception) {
+                    // A storage error may pass, so the id stays pending for the next pass.
+                    failed(e, clock())
+                    onError(newest.idHex, lastError!!)
+                }
             }
+            return n
+        } finally {
+            running = false
         }
-        return n
     }
 
     /** Rows of the newest version that parses (none if no version does), and how the newest version parsed. */
@@ -223,6 +249,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     /** For GET /api/status: files waiting for ingest and the last ingest failure. */
     fun status(): JSONObject =
         JSONObject().put("pending", pending(store.versions(), store.ingested(), PARSER_VERSION).size)
+            .put("running", running)
             .put("last_error", lastError ?: JSONObject.NULL).put("last_error_at", lastErrorAt ?: JSONObject.NULL)
 
     fun shutdown() {
@@ -236,8 +263,10 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     }
 
     companion object {
-        const val PARSER_VERSION = 3
+        const val PARSER_VERSION = 4
 
+        /** A night from POST /api/health/import. */
+        const val SOURCE_IMPORT = 0
         const val SOURCE_SLEEP_STAGES = 1
         const val SOURCE_SLEEP = 2
 
@@ -256,20 +285,24 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
         /**
          * The records that show, one per night. Two records are the same night when they share a bed
          * time or overlap by more than half the shorter one (SLEEP and SLEEP_STAGES can disagree by a
-         * few minutes). Among those, a finished night beats one the watch is still counting, then
-         * SLEEP beats SLEEP_STAGES for its quality and stage durations, then the higher-ranked file wins.
+         * few minutes). An imported night (negative rank, see HealthTables.IMPORT_RANK) never shows when
+         * it is the same night as any watch record, even one that lost to another watch record. Otherwise
+         * a watch night beats an imported one, then a finished night beats one the watch is still
+         * counting, then SLEEP beats SLEEP_STAGES for its breathing quality and stage durations, then
+         * the higher-ranked file wins.
          */
         fun sleepWinners(candidates: List<SleepCandidate>): List<SleepCandidate> {
             val winners = ArrayList<SleepCandidate>()
-            val best = compareByDescending<SleepCandidate> { it.finished }.thenByDescending { it.source }
+            val best = compareByDescending<SleepCandidate> { it.fileRank >= 0 }.thenByDescending { it.finished }.thenByDescending { it.source }
                 .thenByDescending { it.fileRank }.thenBy { it.bedTime }
             for (c in candidates.sortedWith(best)) {
+                if (c.fileRank < 0 && candidates.any { it.fileRank >= 0 && sameNight(it, c) }) continue
                 if (winners.none { sameNight(it, c) }) winners.add(c)
             }
             return winners
         }
 
-        private fun sameNight(a: SleepCandidate, b: SleepCandidate): Boolean {
+        fun sameNight(a: SleepCandidate, b: SleepCandidate): Boolean {
             val overlap = minOf(a.wakeupTime, b.wakeupTime) - maxOf(a.bedTime, b.bedTime)
             val shorter = minOf(a.wakeupTime - a.bedTime, b.wakeupTime - b.bedTime)
             return a.bedTime == b.bedTime || overlap * 2 > shorter
@@ -325,7 +358,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
             wakeupTime = s.wakeupTime,
             tzOffset = s.tzOffsetSeconds,
             finished = s.finished,
-            quality = s.sleepQuality,
+            breathingQuality = s.breathingQuality,
             totalMinutes = s.totalMinutes,
             deepMinutes = s.deepMinutes,
             lightMinutes = s.lightMinutes,
@@ -333,6 +366,15 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
             awakeMinutes = s.awakeMinutes,
             stages = stages(s),
             source = source,
+            nap = s.nap,
+            wakeCount = s.wakeCount,
+            signals = s.signals,
+            respirationPackets = s.respirationPackets,
+            efficiency = s.efficiency,
+            latencySeconds = s.latencySeconds,
+            inBedSeconds = s.inBedSeconds,
+            intoBedTime = s.intoBedTime,
+            leaveBedTime = s.leaveBedTime,
         )
 
         /** SLEEP_STAGES lists only change times, so a stage lasts until the next one or until wakeup. */
@@ -347,7 +389,9 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
                     SleepStageKind.UNKNOWN -> return@mapIndexedNotNull null
                 }
                 val minutes = st.durationMinutes ?: (((sorted.getOrNull(i + 1)?.start ?: s.wakeupTime) - st.start) / 60).toInt().coerceAtLeast(0)
-                SleepStageRow(st.start, kind, minutes)
+                val start = maxOf(st.start, s.bedTime)
+                val end = minOf(st.start + minutes * 60L, sorted.getOrNull(i + 1)?.start ?: s.wakeupTime, s.wakeupTime)
+                if (end <= start) null else SleepStageRow(start, kind, ((end - start) / 60).toInt())
             }
         }
 

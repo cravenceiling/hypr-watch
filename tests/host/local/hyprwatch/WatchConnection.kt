@@ -14,10 +14,13 @@ class WatchConnection {
     var loseCreate = false
     var loseEdit = false
     var loseDelete = false
+    var ignoreCreate = false
+    var lagAfterCreateMs = 0L
+    private var listVisibleAt = 0L
 
     fun status(): JSONObject = JSONObject().put("state", "connected")
 
-    fun reminders(): JSONObject = JSONObject().put("items", JSONArray(items.toString())).put("capacity", capacity)
+    fun reminders(): JSONObject = JSONObject().put("items", if (System.currentTimeMillis() < listVisibleAt) JSONArray() else JSONArray(items.toString())).put("capacity", capacity)
 
     fun createSilent(t: String, s: Long): Long {
         creates++
@@ -25,7 +28,8 @@ class WatchConnection {
         for (i in 0 until items.length()) {
             id = maxOf(id, items.getJSONObject(i).getLong("id") + 1)
         }
-        items.put(item(id, t, s))
+        if (!ignoreCreate) items.put(item(id, t, s))
+        listVisibleAt = System.currentTimeMillis() + lagAfterCreateMs
         if (loseCreate) {
             loseCreate = false
             throw IOException("Simulated lost create ACK")

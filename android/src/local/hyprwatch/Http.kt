@@ -24,8 +24,8 @@ object Http {
     /** The watch face upload's cap: a 6 MB face file in base64 inside JSON. */
     const val MAX_UPLOAD_BODY = 8 * 1024 * 1024
 
-    /** Routes whose body may exceed [MAX_BODY]: `METHOD path`, without the query. */
-    private val LARGE_BODIES = mapOf("POST /api/watch-faces/upload" to MAX_UPLOAD_BODY)
+    /** Routes whose body may exceed [MAX_BODY]: `METHOD path`, without the query. A health import batch shares the upload's cap. */
+    private val LARGE_BODIES = mapOf("POST /api/watch-faces/upload" to MAX_UPLOAD_BODY, "POST /api/health/import" to MAX_UPLOAD_BODY)
 
     /** The largest body [method] [target] may send. */
     fun bodyLimit(method: String, target: String): Int = LARGE_BODIES["$method ${target.substringBefore('?')}"] ?: MAX_BODY

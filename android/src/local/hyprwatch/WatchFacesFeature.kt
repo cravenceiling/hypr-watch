@@ -13,6 +13,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Base64
+import java.util.UUID
 
 /**
  * The watch's installed faces (4/0), switching (4/1), deleting (4/2) and installing (4/4 then a
@@ -33,6 +34,8 @@ class WatchFacesFeature(
     private val replyTimeoutMs: Long = 5_000,
     private val clock: () -> Long = System::currentTimeMillis,
     private val uploads: DataUpload? = null,
+    private val store: WatchFaceStore? = null,
+    private val operationWaitMs: Long = 120_000,
 ) : WatchFeature {
     data class Face(val id: String, val name: String, val active: Boolean, val canDelete: Boolean)
 
@@ -40,7 +43,7 @@ class WatchFacesFeature(
     data class FaceFile(val id: String, val name: String?, val preview: Pair<Int, Int>?, val compatibility: String)
 
     /** One install, kept after it ends so the status can show how it went. */
-    private class Install(val face: FaceFile, val size: Int, val session: Long, val startedAt: Long) {
+    private class Install(val face: FaceFile, val size: Int, val session: Long, val startedAt: Long, val jobId: String) {
         var state = UPLOADING
         var error: String? = null
         var verified = false
@@ -76,6 +79,9 @@ class WatchFacesFeature(
     private var connectReadPending = false
     private var cancelNoReply: (() -> Unit)? = null
     private var install: Install? = null
+    private var installPending = false
+    private var download: JSONObject? = null
+    private var downloadThread: Thread? = null
 
     private class Tickets {
         var sent = 0L
@@ -111,7 +117,19 @@ class WatchFacesFeature(
         }
         host.route("POST", "/api/watch-faces/{id}/activate") { r -> activate(checkedId(r.params.getValue("id"))) }
         host.route("DELETE", "/api/watch-faces/{id}") { r -> delete(checkedId(r.params.getValue("id"))) }
-        if (uploads != null) host.route("POST", "/api/watch-faces/upload") { r -> install(uploads, r.raw) }
+        if (uploads != null) host.route("POST", "/api/watch-faces/upload") { r -> installFile(uploads, decodeFile(r.raw)) }
+        if (store != null) {
+            host.route("GET", "/api/watch-faces/catalog") { r ->
+                require(r.query.keys.all { it in setOf("page", "size") }) { "Use only page and size" }
+                val page = r.query["page"]?.toIntOrNull() ?: if (r.query.containsKey("page")) throw IllegalArgumentException("Invalid page") else 1
+                val size = r.query["size"]?.toIntOrNull() ?: if (r.query.containsKey("size")) throw IllegalArgumentException("Invalid size") else 20
+                val entries = store.list(page, size)
+                JSONObject().put("model", WatchFaceStore.MODEL).put("page", page).put("size", size)
+                    .put("has_more", entries.hasMore).put("faces", JSONArray(entries.faces.map { it.json() }))
+            }
+            host.route("GET", "/api/watch-faces/catalog/{id}") { r -> store.detail(checkedId(r.params.getValue("id"))).json() }
+            if (uploads != null) host.route("POST", "/api/watch-faces/catalog/{id}/install") { r -> startDownload(checkedId(r.params.getValue("id"))) }
+        }
     }
 
     override fun onConnected() {
@@ -135,6 +153,7 @@ class WatchFacesFeature(
             clear()
             listState = "idle"
             connectReadPending = false
+            download?.takeIf { it.optString("state") in setOf("downloading", "verifying") }?.put("state", FAILED)?.put("error", DISCONNECTED)?.put("finished_at", clock())
             install?.let { job ->
                 // An upload usually ended first (DataUpload's hook runs before this one).
                 if (job.state == UPLOADING) end(job, FAILED, DISCONNECTED)
@@ -155,7 +174,7 @@ class WatchFacesFeature(
                 .put("read_at", readAt ?: JSONObject.NULL)
                 .put("supported", supported ?: JSONObject.NULL)
                 .put("list_state", listState)
-                .put("install", installJson(upload))
+                .put("install", download?.let { JSONObject(it.toString()) } ?: installJson(upload))
         }
     }
 
@@ -163,6 +182,7 @@ class WatchFacesFeature(
     private fun installJson(upload: JSONObject?): Any {
         val job = install ?: return JSONObject.NULL
         val j = JSONObject()
+            .put("job_id", job.jobId)
             .put("state", job.state)
             .put("id", job.face.id)
             .put("name", job.face.name ?: JSONObject.NULL)
@@ -223,20 +243,23 @@ class WatchFacesFeature(
         }
 
     /**
-     * POST /api/watch-faces/upload: `{"data": base64 of the .bin}` as [raw] bytes. Checks the file,
-     * reserves the uploader, asks the watch (4/4) and starts the upload; returns while it runs.
+     * Local files and checked catalog downloads share the uploader reservation and watch verification.
+     * Returns once the upload starts; the watch result and re-read finish it later.
      */
-    private fun install(up: DataUpload, raw: ByteArray): JSONObject {
-        val file = decodeFile(raw)
+    private fun installFile(up: DataUpload, file: ByteArray, expectedSession: Long? = null, catalogJob: JSONObject? = null): JSONObject {
         val face = parseFace(file)
-        return host.operation {
+        return host.operation(waitMs = if (expectedSession == null) 0 else operationWaitMs) {
             val s = begin()
-            synchronized(lock) {
+            val reservation = synchronized(lock) {
+                if (expectedSession != null && (s != expectedSession || session != expectedSession)) throw IOException(DISCONNECTED)
+                if (expectedSession == null && download?.optString("state") in setOf("downloading", "verifying")) throw Http.Conflict("A watch face is already being downloaded")
                 if (install?.running == true) throw Http.Conflict("A watch face is already being installed")
                 if (faces?.any { it.id == face.id } == true) throw Http.Conflict("Watch face ${face.id} is already installed; delete it first")
+                // Held from before 4/4, so no icon takes the uploader while the watch prepares for the face.
+                val reserved = up.reserve() ?: throw Http.Conflict("Another upload to the watch is in progress")
+                installPending = true
+                reserved
             }
-            // Held from before 4/4, so no icon takes the uploader while the watch prepares for the face.
-            val reservation = up.reserve() ?: throw Http.Conflict("Another upload to the watch is in progress")
             try {
                 val start = Proto.command(TYPE, INSTALL, Proto.bytes(6, Proto.bytes(6, Proto.join(Proto.text(1, face.id), Proto.num(2, file.size.toLong()), Proto.num(3, 65536)))))
                 val reply = exchange(INSTALL, s, start, "watch face install start").cmd
@@ -248,19 +271,21 @@ class WatchFacesFeature(
                     2L -> throw Http.Conflict("Watch face ${face.id} is already installed; delete it first")
                     else -> throw IOException("The watch refused to install watch face ${face.id}: ${PREPARE[status] ?: "unknown reason"} (prepare status $status)")
                 }
-                val job = Install(face, file.size, s, clock())
+                val job = Install(face, file.size, s, catalogJob?.getLong("started_at") ?: clock(), catalogJob?.getString("job_id") ?: UUID.randomUUID().toString())
                 synchronized(lock) {
                     if (session != s) throw IOException("The watch disconnected")
                     install = job
+                    download = null
                 }
                 try {
                     // Never false: the reservation holds the uploader.
                     up.start(DataUpload.TYPE_WATCHFACE, file, reservation) { error -> uploaded(job, error) }
-                } catch (e: IOException) {
-                    synchronized(lock) { end(job, FAILED, e.message) }
+                } catch (e: Throwable) {
+                    synchronized(lock) { end(job, FAILED, e.message ?: "The watch face could not be installed") }
                     throw e
                 }
             } finally {
+                synchronized(lock) { installPending = false }
                 up.release(reservation)
             }
             host.log("Watch face ${face.id} install: uploading ${file.size} bytes")
@@ -270,7 +295,44 @@ class WatchFacesFeature(
 
     /** Switching or deleting faces while one installs could pull the face list out from under it. */
     private fun notInstalling() {
-        synchronized(lock) { if (install?.running == true) throw Http.Conflict("A watch face is being installed; try again when it finishes") }
+        synchronized(lock) { if (installPending || install?.running == true || download?.optString("state") in setOf("downloading", "verifying")) throw Http.Conflict("A watch face is being installed; try again when it finishes") }
+    }
+
+    private fun startDownload(id: String): JSONObject {
+        val s: Long
+        val job: JSONObject
+        synchronized(lock) {
+            s = begin()
+            notInstalling()
+            if (faces?.any { it.id == id } == true) throw Http.Conflict("Watch face $id is already installed")
+            job = JSONObject().put("job_id", UUID.randomUUID().toString()).put("id", id).put("name", "Watch face $id").put("state", "downloading")
+                .put("percent", 0).put("started_at", clock()).put("error", JSONObject.NULL)
+            download = job
+        }
+        downloadThread = Thread({
+            var failure = "The watch face could not be installed"
+            try {
+                val file = store!!.download(id, identified = { face -> synchronized(lock) { job.put("name", face.name).put("size", face.size) } }) { percent -> synchronized(lock) { job.put("percent", percent) } }
+                synchronized(lock) {
+                    if (s != session || !host.connected) throw IOException(DISCONNECTED)
+                    job.put("state", "verifying")
+                }
+                installFile(uploads!!, file, expectedSession = s, catalogJob = job)
+            } catch (e: Throwable) {
+                failure = if (e is InterruptedException) "The watch face install was interrupted" else e.message ?: failure
+            } finally {
+                synchronized(lock) {
+                    if (download === job && job.optString("state") in setOf("downloading", "verifying")) {
+                        job.put("state", FAILED).put("error", failure).put("finished_at", clock())
+                    }
+                }
+            }
+        }, "watch-face-download").also { it.isDaemon = true; it.start() }
+        return synchronized(lock) { JSONObject().put("started", true).put("install", JSONObject(job.toString())) }
+    }
+
+    override fun close() {
+        downloadThread?.interrupt()
     }
 
     /** The upload of [job] ended; on success wait for the install result, unless it came first. Never blocks. */

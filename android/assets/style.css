@@ -9,8 +9,8 @@
 }
 
 /*
- * Parchment and ink. The chrome holds no colour: ink is the accent and the selected state is an
- * inverted ink block. Hue appears only on status (brick for errors, ochre for warnings).
+ * Parchment in light mode, true black in dark mode. Chrome uses ink for the accent and selection.
+ * Health metrics share their colours across tiles and charts.
  * Text colours are the readable tones; the *-mark colours are for squares, bars and fills.
  */
 :root {
@@ -50,13 +50,18 @@
   --device-rim: #3a382f;
   --skeleton: #c1bda5;
 
-  /* Charts are ink: one subject, one tone. Sleep stages are a lightness ramp; awake is the one hue. */
-  --viz-steps: #211f1b;
+  --metric-steps: #21603b;
+  --metric-heart: #9e2029;
+  --metric-sleep: #5943a6;
+  --metric-spo2: #005c74;
+  --metric-stress: #714800;
+
+  --viz-steps: var(--metric-steps);
   --viz-muted: #7f7a64;
-  --viz-hr: #211f1b;
-  --viz-deep: #211f1b;
-  --viz-rem: #5e5b4c;
-  --viz-light: #9c9882;
+  --viz-hr: var(--metric-heart);
+  --viz-deep: #2e2170;
+  --viz-rem: var(--metric-sleep);
+  --viz-light: #8f7fd6;
   --viz-awake: #8a7633;
   --grid: #b9b5a0;
 
@@ -93,46 +98,53 @@
 /* Set by theme.js before first paint: the saved Appearance on the phone, else the system setting. */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #2f2d26;
-  --surface: #36342c;
-  --surface-2: #3b3930;
-  --overlay: #3d3b32;
-  --field: #2b2923;
-  --ink: #d1cdb7;
-  --ink-2: #a8a593;
-  --ink-3: #a3a08d;
-  --line: #4f4d45;
-  --line-strong: #67645a;
-  --accent: #d1cdb7;
-  --accent-press: #bdb9a2;
-  --accent-text: #d1cdb7;
-  --accent-soft: #3d3b33;
-  --accent-soft-press: #45433a;
-  --on-accent: #2f2d26;
-  --ok: #d1cdb7;
-  --ok-soft: #3d3b33;
-  --warn: #d3c47e;
-  --warn-mark: #c2b169;
-  --warn-soft: #403a24;
-  --danger: #e09583;
-  --danger-mark: #c96b57;
-  --danger-strong: #a94a38;
-  --on-danger: #f3efe2;
-  --danger-soft: #45302a;
-  --scrim: rgb(0 0 0 / 0.55);
-  --shadow-float: 0 16px 40px rgb(0 0 0 / 0.45), 0 0 0 1px rgb(209 205 183 / 0.1);
-  --focus: #d1cdb7;
-  --device: #12110e;
-  --device-rim: #5a584e;
-  --skeleton: #3a382f;
-  --viz-steps: #d1cdb7;
-  --viz-muted: #7f7c6d;
-  --viz-hr: #d1cdb7;
-  --viz-deep: #e4e0cb;
-  --viz-rem: #a8a593;
-  --viz-light: #6f6c5e;
-  --viz-awake: #9a8740;
-  --grid: #45433a;
+  --bg: #000000;
+  --surface: #141416;
+  --surface-2: #1c1c1f;
+  --overlay: #222225;
+  --field: #0e0e10;
+  --ink: #ffffff;
+  --ink-2: #a8a8ae;
+  --ink-3: #8f8f96;
+  --line: #262629;
+  --line-strong: #3b3b40;
+  --accent: #f5f5f7;
+  --accent-press: #d9d9de;
+  --accent-text: #ffffff;
+  --accent-soft: #232326;
+  --accent-soft-press: #2c2c30;
+  --on-accent: #000000;
+  --ok: #3ddc84;
+  --ok-soft: #10291c;
+  --warn: #ffc043;
+  --warn-mark: #ffb020;
+  --warn-soft: #2e2410;
+  --danger: #ff7a70;
+  --danger-mark: #ff5a5f;
+  --danger-strong: #d93a3a;
+  --on-danger: #ffffff;
+  --danger-soft: #331415;
+  --scrim: rgb(0 0 0 / 0.7);
+  --shadow-float: 0 16px 40px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.1);
+  --focus: #ffffff;
+  --device: #000000;
+  --device-rim: #3b3b40;
+  --skeleton: #222225;
+
+  --metric-steps: #3ddc84;
+  --metric-heart: #ff5a5f;
+  --metric-sleep: #9d8cff;
+  --metric-spo2: #34c6ff;
+  --metric-stress: #ffb020;
+
+  --viz-steps: var(--metric-steps);
+  --viz-muted: #2a7d52;
+  --viz-hr: var(--metric-heart);
+  --viz-deep: #6a54f0;
+  --viz-rem: var(--metric-sleep);
+  --viz-light: #c9c0ff;
+  --viz-awake: #ffb020;
+  --grid: #222225;
 }
 
 /* ---------- Base ---------- */
@@ -351,7 +363,7 @@ button .icon {
   height: 18px;
 }
 
-#sync-watch.busy .icon {
+#sync-now.busy .icon {
   animation: spin 650ms linear infinite;
 }
 
@@ -1755,8 +1767,7 @@ html:not([data-view="notes"]) .toast {
   display: none;
 }
 
-/* Sync and access status rows reuse the watch card's dot. */
-.sync-card,
+/* Access status rows reuse the watch card's dot. */
 .access-row {
   display: flex;
   align-items: flex-start;
@@ -1764,26 +1775,8 @@ html:not([data-view="notes"]) .toast {
   border-radius: var(--r-card);
 }
 
-/* On narrow cards the button drops below the text instead of squeezing it, as in .access-row. */
-.sync-card {
-  flex-wrap: wrap;
-  margin: 4px 0 16px;
-  padding: 10px 10px 10px 16px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.sync-card > button,
 .access-row > button {
   align-self: center;
-}
-
-.sync-card > .sync-text {
-  flex: 1 1 160px;
-}
-
-.sync-card > button {
-  margin-left: auto;
 }
 
 .sync-text {
@@ -1831,8 +1824,70 @@ html:not([data-view="notes"]) .toast {
   box-shadow: none;
 }
 
-#health-sync-now.busy .icon {
-  animation: spin 650ms linear infinite;
+/* The shared sync control: one status line under the view's title, the button at its end.
+   Its height holds steady while a sync runs; only a problem adds a second line. */
+.shared-sync {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+  min-height: 44px;
+  margin: -4px 0 14px;
+}
+
+.shared-sync > .status-dot {
+  margin-top: 0;
+}
+
+/* With a second line, the dot stays level with the title. */
+.shared-sync[data-detail="shown"] > .status-dot {
+  align-self: start;
+  margin-top: 4.6px;
+}
+
+.shared-sync .sync-text {
+  padding: 0;
+}
+
+.shared-sync .sync-title {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 450;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shared-sync[data-state="busy"] .sync-title,
+.shared-sync[data-state="error"] .sync-title {
+  color: var(--ink);
+}
+
+.shared-sync[data-detail="quiet"] .sync-detail {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.shared-sync[data-detail="shown"] .sync-detail {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.shared-sync[data-state="error"] .sync-detail {
+  color: var(--danger);
+}
+
+/* Fits "Syncing" so the label change never shifts the line. */
+#sync-now {
+  min-width: 104px;
+  justify-content: center;
 }
 
 .callout {
@@ -1918,11 +1973,79 @@ html:not([data-view="notes"]) .toast {
   animation: skeleton-in 200ms ease 400ms forwards;
 }
 
+/* Placeholder bars, each sized to the line it stands in for so nothing moves when data arrives. */
+.sk {
+  display: block;
+  border-radius: 4px;
+  background: var(--skeleton);
+  animation: sk-pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes sk-pulse {
+  to {
+    opacity: 0.55;
+  }
+}
+
+.skeleton-tile .sk-label { width: 44%; height: 12px; margin: 3.4px 0; }
+.skeleton-tile .sk-value { width: 36%; height: 24px; margin: 5.6px 0 3.6px; }
+.skeleton-tile .sk-value-lg { width: 32%; height: 34px; margin: 6.6px 0 4.6px; }
+.skeleton-tile .sk-meter { width: 100%; height: 6px; margin: 10px 0 8px; }
+.skeleton-tile .sk-note { width: 62%; height: 11px; margin: 3.6px 0; }
+
+/* Charts that haven't drawn yet hold their final height as a placeholder block. */
+.health-body[aria-busy="true"] .chart:empty {
+  opacity: 0;
+  animation: skeleton-in 200ms ease 400ms forwards;
+}
+
+.health-body[aria-busy="true"] .chart-card .card-sub:empty {
+  display: block;
+  height: 18.2px;
+}
+
+.health-body[aria-busy="true"] .chart-card .card-sub:empty::before {
+  content: "";
+  display: block;
+  width: 48%;
+  height: 11px;
+  margin-top: 3.6px;
+  border-radius: 4px;
+  background: var(--skeleton);
+}
+
+.health-body[aria-busy="true"] .mini-stats:empty {
+  min-height: 70px;
+}
+
+.health-body[aria-busy="true"] .legend:empty {
+  min-height: 39px;
+}
+
+.health-body[aria-busy="true"] .chart:empty::before {
+  content: "";
+  display: block;
+  min-height: inherit;
+  border-radius: var(--r-chip);
+  background: var(--skeleton);
+  animation: sk-pulse 1.2s ease-in-out infinite alternate;
+}
+
 .tile-label {
   font-size: 13px;
   font-weight: 500;
   color: var(--ink-2);
 }
+
+.tile-steps .tile-label { color: var(--metric-steps); }
+.tile-heart .tile-label { color: var(--metric-heart); }
+.tile-sleep .tile-label { color: var(--metric-sleep); }
+.tile-spo2 .tile-label { color: var(--metric-spo2); }
+.tile-stress .tile-label { color: var(--metric-stress); }
+
+#steps-title { color: var(--metric-steps); }
+#hr-title { color: var(--metric-heart); }
+#sleep-title { color: var(--metric-sleep); }
 
 .tile-value {
   display: flex;
@@ -2807,7 +2930,7 @@ button.is-busy:disabled {
 
 .live-card[data-state="live"] .live-icon,
 .live-card[data-state="measuring"] .live-icon {
-  color: var(--danger-mark);
+  color: var(--metric-heart);
 }
 
 .live-card[data-state="live"] .live-icon .icon {
@@ -3840,12 +3963,12 @@ button.is-busy:disabled {
     grid-column: 1 / -1;
   }
 
-  /* Every section is open on wide screens; the heading is just a heading. */
-  .fold-head {
+  /* Watch faces stays closed until opened, when its catalog can contact Xiaomi. */
+  .fold:not(#sec-faces) > .fold-head {
     cursor: default;
   }
 
-  .fold-head .chevron {
+  .fold:not(#sec-faces) > .fold-head .chevron {
     display: none;
   }
 
@@ -4143,6 +4266,10 @@ button.is-busy:disabled {
     margin-top: 0;
   }
 
+  #list-pane > .shared-sync {
+    margin-top: 12px;
+  }
+
   /* The top bar shows the wordmark; the h1 stays for screen readers, visually hidden. */
   #list-pane > .top .brand {
     position: absolute;
@@ -4188,7 +4315,6 @@ button.is-busy:disabled {
     white-space: nowrap;
   }
 
-  /* Sync status and the live heart rate share the first row. */
   #health-view {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4200,18 +4326,9 @@ button.is-busy:disabled {
     grid-column: 1 / -1;
   }
 
-  #health-view > .sync-card,
   #health-view > .live-card {
-    grid-column: auto;
+    grid-column: 1 / -1;
     margin: 0 0 28px;
-  }
-
-  #health-view > .sync-card {
-    align-items: center;
-  }
-
-  #health-view > .sync-card > .status-dot {
-    margin-top: 0;
   }
 
   .tiles {
@@ -4300,6 +4417,11 @@ button.is-busy:disabled {
     transition: none;
   }
 
+  .sk,
+  .health-body[aria-busy="true"] .chart:empty::before {
+    animation: none;
+  }
+
   @starting-style {
     .watch-fields {
       transform: none;
@@ -4314,3 +4436,115 @@ button.is-busy:disabled {
     transition: none;
   }
 }
+/* Catalog previews follow the Redmi Watch 5 Active's 320 by 385 display. */
+.faces-section-title { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+.face-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 14px; margin: 18px 0; padding: 0; list-style: none; }
+.face-card { min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+.face-preview { position: relative; width: 100%; aspect-ratio: 320 / 385; overflow: hidden; border-radius: 22%; background: var(--bg); border: 1px solid var(--line); }
+.face-preview canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+.face-preview canvas[hidden], .face-placeholder[hidden] { display: none; }
+.face-placeholder { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; text-align: center; color: var(--ink-3); font-size: 13px; }
+.face-card .face-name { font-weight: 550; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+/* The Active badge matches the Use button's height so names stay on one baseline across a row. */
+.face-card .chip { align-self: flex-start; min-height: 36px; padding: 0 12px; border-radius: var(--r-control); font-size: 14px; }
+.face-skeleton .face-preview { border: 0; background: var(--skeleton); }
+.face-skeleton .sk-face-name { width: 58%; height: 12px; margin: 3.1px 0; }
+.face-skeleton .sk-face-button { width: 58px; height: 36px; border-radius: var(--r-control); }
+.face-card .face-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.face-card .face-actions::after { display: none; }
+.face-card .face-actions .icon-button.small { width: 36px; min-height: 36px; }
+.face-catalog { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+.face-catalog-card { width: 100%; display: flex; flex-direction: column; align-items: stretch; text-align: left; gap: 8px; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.face-catalog-size { font-size: 11px; color: var(--ink-3); }
+.face-detail-previews { display: flex; justify-content: flex-start; gap: 18px; overflow-x: auto; padding-bottom: 14px; scroll-snap-type: x mandatory; }
+.face-detail-previews .face-preview { flex: 0 0 78%; max-width: 280px; margin: 0 auto; scroll-snap-align: center; }
+.face-detail-sheet .sheet-body { padding-top: 20px; }
+@media (min-width: 760px) { .face-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+/* Sleep detail and daily health summaries. */
+.tile-sleep { cursor: pointer; }
+.tile-sleep .tile-value, .sleep-score, .sleep-band { color: var(--metric-sleep, var(--ink)); }
+.tile-sleep:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.sleep-card-open { display: flex; width: 100%; align-items: center; justify-content: space-between; text-align: left; gap: 12px; margin-bottom: 12px; }
+.sleep-card-open .card-sub { display: block; }
+.sleep-card-open > .icon { color: var(--metric-sleep, var(--ink)); flex: none; }
+.seg-score { fill: var(--metric-sleep, var(--ink)); opacity: .7; }
+.seg-score.is-today { opacity: 1; }
+.metric-heart .line { stroke: var(--metric-heart, var(--viz-hr)); }
+.metric-heart .dot { fill: var(--metric-heart, var(--viz-hr)); }
+.mini-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 12px 0 18px; }
+.stat-label { display: block; color: var(--ink-2); font-size: 11px; margin-bottom: 4px; }
+.stat-value { display: block; font-size: 15px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.sleep-view-head { gap: 6px; }
+.back-icon { transform: rotate(180deg); }
+.sleep-day-picker { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0 10px; }
+/* The native picker covers the readable label, so a tap anywhere opens it. */
+.sleep-date-field { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: var(--r-control); font-size: 16px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.sleep-date-field > .icon { width: 16px; height: 16px; color: var(--ink-2); }
+.sleep-date-field:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.sleep-date-field input { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+.sleep-date-field input::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: auto; height: auto; margin: 0; cursor: pointer; }
+.sleep-skeleton .sleep-hero { display: flex; flex-direction: column; align-items: center; }
+.sleep-skeleton .sk-eyebrow { width: 96px; height: 10px; margin: 3px 0 2.9px; }
+.sleep-skeleton .sk-score { width: 132px; height: 76px; margin: 8.2px 0; border-radius: 10px; }
+.sleep-skeleton .sk-band { width: 56px; height: 18px; margin: 5.85px 0; }
+.sleep-skeleton .sk-out { width: 72px; height: 11px; margin: 4.9px 0 2.9px; }
+.sleep-skeleton .sleep-times { align-self: stretch; }
+.sk-stat { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.sk-stat-label { width: 64px; height: 10px; margin-top: 2px; }
+.sk-stat-value { width: 56px; height: 16px; margin: 4px 0 3.7px; }
+.sleep-skeleton .card { margin-top: 0; }
+.sk-card-title { width: 34%; height: 16px; margin: 2px 0 8px; }
+.sk-card-sub { width: 52%; height: 12px; margin-bottom: 15px; }
+.sk-chart { width: 100%; height: 180px; margin-bottom: 32px; border-radius: var(--r-chip); }
+.sk-row { width: 100%; height: 14px; margin-top: 46px; }
+.sk-row:last-child { margin-bottom: 118px; }
+.sleep-skeleton:not([hidden]) + #sleep-detail-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.sleep-hero { padding: 20px 0 6px; text-align: center; }
+.sleep-eyebrow { font-size: 11px; letter-spacing: .12em; color: var(--ink-2); }
+.sleep-score { font-size: 84px; font-weight: 550; line-height: 1.1; letter-spacing: -.06em; font-variant-numeric: tabular-nums; }
+.sleep-band { font-size: 19px; margin: 2px 0; font-weight: 500; }
+.sleep-hero > .card-sub { font-size: 12px; }
+.sleep-times { margin-top: 18px; border-top: 1px solid var(--line); padding: 16px 0; }
+.sleep-detail-grid { display: grid; gap: 14px; }
+.sleep-trend-card { margin-top: 14px; }
+.sleep-trend-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+.sleep-trend-head .segmented { flex: none; }
+.sleep-stage-connector { stroke: var(--metric-sleep, var(--ink-3)); stroke-width: 1; opacity: .4; }
+.hypnogram rect { cursor: pointer; }
+.hypnogram-selection { font-size: 12px; color: var(--ink-2); min-height: 32px; padding-top: 4px; }
+.sleep-stage-totals { display: grid; gap: 14px; padding-top: 10px; }
+.sleep-stage-label { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.sleep-stage-label strong { margin-left: auto; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sleep-stage-track { height: 4px; border-radius: 2px; background: var(--surface-2); margin-top: 6px; overflow: hidden; }
+.sleep-stage-track span { display: block; height: 100%; border-radius: inherit; }
+.sleep-stage-track .seg-deep { background: var(--viz-deep); }
+.sleep-stage-track .seg-light { background: var(--viz-light); }
+.sleep-stage-track .seg-rem { background: var(--viz-rem); }
+.sleep-stage-track .seg-awake { background: var(--viz-awake); }
+.sleep-stage-row .hint { margin-top: 4px; font-size: 10px; }
+.sleep-factors { list-style: none; padding: 0; }
+.sleep-factors li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.sleep-factors li:last-child { border-bottom: none; }
+.sleep-factors small { display: block; font-size: 11px; color: var(--ink-2); margin-top: 3px; }
+.sleep-factors strong { font-variant-numeric: tabular-nums; font-weight: 550; }
+.nap-row { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.nap-row:last-child { border-bottom: 0; }
+.nap-row summary { cursor: pointer; min-height: 32px; }
+.stress-distribution { display: flex; height: 10px; border-radius: 5px; overflow: hidden; margin: 16px 0; background: var(--surface-2); }
+.stress-bands { list-style: none; padding: 0; display: grid; gap: 12px; }
+.stress-bands li { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.stress-bands strong { margin-left: auto; font-size: 12px; font-weight: 500; }
+/* Distinct hues per band, low to high, so adjacent shares stay readable. */
+.stress-band-0 { background: var(--metric-spo2); }
+.stress-band-1 { background: var(--metric-steps); }
+.stress-band-2 { background: var(--metric-stress); }
+.stress-band-3 { background: var(--metric-heart); }
+@media (min-width: 900px) {
+  .sleep-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .sleep-hero { max-width: 480px; margin: auto; }
+  .sleep-day-picker { max-width: 480px; margin-inline: auto; }
+}
+
+.sleep-view .section-note:empty { display: none; }
+.sleep-view .view-title:focus { outline: none; }

@@ -13,12 +13,13 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
  * [HealthTables] in `health.db`, in their own database so the Bluetooth reader thread never waits
  * on the notes lock that NotesSync holds across watch requests.
  */
-class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTables.VERSION), HealthFeature.Store, SettingsStore, HealthIngest.Store, HealthConnectExport.Source {
+class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTables.VERSION), HealthFeature.Store, SettingsStore, HealthIngest.Store, HealthApi.Source {
     init {
         setWriteAheadLoggingEnabled(true)
     }
 
     private val tables = HealthTables(AndroidSql { db() })
+    private val watchTables = HealthTables(AndroidSql { db() }, watchOnly = true)
 
     // getWritableDatabase() takes this object's lock, which save() holds while waiting for SQLite's
     // write connection. Resolving it per statement inside an ingest transaction would deadlock, so
@@ -78,6 +79,10 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = upgrade(db, oldVersion)
 
+    override fun oversized(): Set<String> = locked { tables.oversized() }
+
+    override fun oversized(id: ByteArray, size: Long, at: Long) = locked { tables.oversized(id, size, at) }
+
     override fun seen(ids: List<ByteArray>, at: Long): Set<String> = locked { tables.seen(ids, at) }
 
     override fun save(id: ByteArray, crc: Long, data: ByteArray, complete: Boolean, at: Long): Boolean =
@@ -117,7 +122,7 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = open { tables.forEachMinute(from, to, block) }
 
-    override fun sleepSessions(from: String, to: String, limit: Int): List<SleepRow> = open { tables.sleepSessions(from, to, limit) }
+    override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean): List<SleepRow> = open { tables.sleepSessions(from, to, limit, includeSignals) }
 
     override fun manualSamples(from: String, to: String, limit: Int): List<ManualRow> = open { tables.manualSamples(from, to, limit) }
 
@@ -125,9 +130,48 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun parseReport(): List<ReportRow> = open { tables.parseReport() }
 
-    override fun ingestSeq(): Long = open { tables.ingestSeq() }
+    /** POST /api/health/import; [raw] is the request body. */
+    fun importBatch(raw: ByteArray): JSONObject {
+        val batch = HealthImport.parse(raw)
+        val tables = open { tables.importRows(batch.rows, batch.dryRun) }
+        return JSONObject().put("dry_run", batch.dryRun).put("tables", tables)
+    }
 
-    override fun exportDates(ingestedAfter: Long?): List<String> = open { tables.exportDates(ingestedAfter) }
+    /** DELETE /api/health/import?from=&to=[&dry_run=true]. */
+    fun deleteImport(query: Map<String, String>): JSONObject {
+        query.keys.firstOrNull { it !in setOf("from", "to", "dry_run") }?.let { throw IllegalArgumentException("Unknown query parameter '$it'") }
+        val (from, to) = HealthApi.range(query)
+        val dryRun = when (query["dry_run"]) {
+            null, "false" -> false
+            "true" -> true
+            else -> throw IllegalArgumentException("'dry_run' must be true or false")
+        }
+        val deleted = open { tables.deleteImported(from, to, dryRun) }
+        return JSONObject().put("dry_run", dryRun).put("from", from).put("to", to).put("deleted", deleted)
+    }
+
+    /** The Health Connect export's source: the watch's rows only (HealthTables' watchOnly). */
+    val exportSource: HealthConnectExport.Source = object : HealthConnectExport.Source {
+        override fun dailySummaries(from: String, to: String) = open { watchTables.dailySummaries(from, to) }
+
+        override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = open { watchTables.forEachMinute(from, to, block) }
+
+        override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = open { watchTables.sleepSessions(from, to, limit, includeSignals) }
+
+        override fun manualSamples(from: String, to: String, limit: Int) = open { watchTables.manualSamples(from, to, limit) }
+
+        override fun workouts(from: String, to: String, limit: Int) = open { watchTables.workouts(from, to, limit) }
+
+        override fun parseReport() = open { watchTables.parseReport() }
+
+        override fun ingestSeq() = open { watchTables.ingestSeq() }
+
+        override fun exportDates(ingestedAfter: Long?) = open { watchTables.exportDates(ingestedAfter) }
+
+        override fun setting(key: String) = this@HealthStore.setting(key)
+
+        override fun setting(key: String, value: String) = this@HealthStore.setting(key, value)
+    }
 
     companion object {
         /** Also run by a restore on its copy of health.db, before the copy replaces this one. */

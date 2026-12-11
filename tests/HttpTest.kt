@@ -58,6 +58,7 @@ object HttpTest {
 
         // One route may send a larger body; the cap stays bounded and ignores the query.
         check(Http.bodyLimit("POST", "/api/watch-faces/upload") == 8_388_608 && Http.bodyLimit("POST", "/api/watch-faces/upload?x=1") == 8_388_608, "Upload route cap")
+        check(Http.bodyLimit("POST", "/api/health/import") == 8_388_608 && Http.bodyLimit("GET", "/api/health/import") == 100_000, "Health import cap")
         check(Http.bodyLimit("GET", "/api/watch-faces/upload") == 100_000 && Http.bodyLimit("POST", "/api/watch-faces") == 100_000 && Http.bodyLimit("POST", "/api/notes") == 100_000, "Every other route keeps 100000")
         val large = "{\"data\":\"" + "A".repeat(200_000) + "\"}"
         val upload = exchange("POST /api/watch-faces/upload HTTP/1.1\r\nContent-Length: ${large.length}\r\n\r\n$large")

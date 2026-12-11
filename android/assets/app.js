@@ -44,6 +44,7 @@ const state = {
   notes: [],
   renderKey: '',
   status: null,
+  sync: null,
   loaded: false,
   reachable: true,
   selectedId: null,
@@ -172,7 +173,7 @@ function hideAccess() {
 }
 
 function setViewsInert(inert) {
-  for (const id of ['health-view', 'settings-view', 'tabs']) $(id).inert = inert;
+  for (const id of ['health-view', 'settings-view', 'tabs', 'sync-control']) $(id).inert = inert;
 }
 
 $('access-form').addEventListener('submit', async (event) => {
@@ -206,6 +207,7 @@ async function refresh() {
   if (seq !== state.refreshSeq || writes !== state.writeSeq) return;
   state.notes = list.notes;
   state.status = status;
+  state.sync = status.sync;
   state.loaded = true;
   // Repaint only when something visible changed; the minute bucket keeps relative times fresh.
   // List chips also depend on the watch connection and no-alert support.
@@ -216,9 +218,10 @@ async function refresh() {
   }
   renderWatch();
   renderDevice();
-  renderHealthSync();
+  renderSync();
   syncEditorWithServer();
   onFeatureStatus();
+  if (view.current === 'settings' && !settings.loaded && !settings.loading) loadSettings();
 }
 
 async function quietRefresh() {
@@ -234,6 +237,7 @@ function setReachable(reachable) {
   state.reachable = reachable;
   $('offline-text').textContent = offlineMessage();
   $('offline').hidden = reachable;
+  renderSync();
 }
 
 $('retry').addEventListener('click', async () => {
@@ -502,7 +506,7 @@ function renderWatch() {
   const status = state.status;
   if (!status) return;
   const watch = status.watch || {};
-  const sync = status.sync || {};
+  const sync = status.notes_sync || {};
   const supported = Boolean(status.silent_notes_supported);
   const connecting = state.busy.connect || watch.state === 'connecting';
   const connected = watch.state === 'connected' && !state.busy.connect;
@@ -546,9 +550,6 @@ function renderWatch() {
   if (connecting) connectButton.append(element('span', 'spinner'), document.createTextNode('Connecting…'));
   else connectButton.textContent = watch.state === 'error' ? 'Try again' : 'Connect';
 
-  const syncButton = $('sync-watch');
-  syncButton.hidden = !connected;
-  syncButton.disabled = !supported || state.busy.sync;
   $('disconnect-watch').hidden = !connected;
 
   // One warning at a time, most actionable first.
@@ -605,25 +606,6 @@ $('disconnect-watch').addEventListener('click', () =>
     notice('Watch disconnected');
   }),
 );
-
-$('sync-watch').addEventListener('click', async () => {
-  const button = $('sync-watch');
-  state.busy.sync = true;
-  button.disabled = true;
-  button.classList.add('busy');
-  try {
-    await api('watch/sync', 'POST', {});
-    await refresh();
-    // The bridge writes one watch change per cycle, and cycles run every 15 seconds.
-    notice('Sync started. If several notes changed, the rest follow every 15 seconds.');
-  } catch (error) {
-    report(error);
-  } finally {
-    state.busy.sync = false;
-    button.classList.remove('busy');
-    renderWatch();
-  }
-});
 
 $('export-notes').addEventListener('click', () =>
   attempt(async () => {
@@ -980,6 +962,7 @@ function showSheet() {
   document.documentElement.classList.add('sheet-open');
   $('list-pane').inert = true;
   $('tabs').inert = true;
+  $('sync-control').inert = true;
   if (!(history.state && history.state.sheet)) history.pushState({ sheet: true }, '');
   fitEditor();
 }
@@ -992,6 +975,7 @@ function hideSheet() {
   document.documentElement.classList.remove('sheet-open');
   $('list-pane').inert = false;
   $('tabs').inert = !$('access').hidden;
+  $('sync-control').inert = !$('access').hidden;
   hideDiscard();
   state.selectedId = null;
   state.revision = null;
@@ -1059,6 +1043,7 @@ mobileQuery.addEventListener('change', () => {
     document.documentElement.classList.remove('sheet-open');
     $('list-pane').inert = !$('access').hidden;
     $('tabs').inert = !$('access').hidden;
+    $('sync-control').inert = !$('access').hidden;
     // Drop the sheet's history entry, or the next Back would do nothing visible.
     if (history.state && history.state.sheet) history.back();
   } else if (state.selectedId || snapshot() !== state.baseline) {
@@ -1146,8 +1131,8 @@ fitEditor();
  * leaves the app. Switching between Health and Settings replaces that entry. The URL never changes: native code
  * only injects the token for the page's root URL.
  */
-const VIEWS = ['notes', 'health', 'settings'];
-const VIEW_PANES = { notes: 'list-pane', health: 'health-view', settings: 'settings-view' };
+const VIEWS = ['notes', 'health', 'settings', 'sleep'];
+const VIEW_PANES = { notes: 'list-pane', health: 'health-view', settings: 'settings-view', sleep: 'sleep-view' };
 const view = { current: 'notes', scroll: {} };
 
 function viewFromHistory() {
@@ -1160,8 +1145,9 @@ function showView(name, options = {}) {
   view.current = name;
   document.documentElement.dataset.view = name;
   for (const [key, id] of Object.entries(VIEW_PANES)) $(id).hidden = key !== name;
+  $(VIEW_PANES[name]).querySelector(':scope > .top, :scope > .view-head').after($('sync-control'));
   document.querySelectorAll('.tab').forEach((tab) => {
-    if (tab.dataset.view === name) tab.setAttribute('aria-current', 'page');
+    if (tab.dataset.view === (name === 'sleep' ? 'health' : name)) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
   });
   window.scrollTo(0, view.scroll[name] || 0);
@@ -1169,10 +1155,13 @@ function showView(name, options = {}) {
   scheduleNotifPoll();
   syncLiveHeartRate();
   if (name === 'health') {
-    renderHealthSync();
+    renderSync();
     loadHealth();
+  } else if (name === 'sleep') {
+    loadSleepNight(history.state.date || isoDate(new Date()));
   } else if (name === 'settings') {
     loadSettings();
+    renderFaceCatalog();
   } else if (isMobile() && !editor.classList.contains('open') && (state.selectedId || snapshot() !== state.baseline)) {
     // A note left open while the layout changed comes back as the sheet rather than hidden and unguarded.
     showSheet();
@@ -1180,6 +1169,12 @@ function showView(name, options = {}) {
 }
 
 function goToView(name) {
+  if (view.current === 'sleep' && name === 'health') { history.back(); return; }
+  if (view.current === 'sleep' && name === 'notes') { history.go(-2); return; }
+  if (view.current === 'sleep' && name === 'settings') {
+    window.addEventListener('popstate', () => goToView(name), { once: true });
+    history.back(); return;
+  }
   if (name === view.current) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
     return;
@@ -1213,6 +1208,7 @@ const decimalFormat = new Intl.NumberFormat(navigator.language, { maximumFractio
 const compactFormat = new Intl.NumberFormat(navigator.language, { notation: 'compact', maximumFractionDigits: 1 });
 const weekdayFormat = new Intl.DateTimeFormat(navigator.language, { weekday: 'short' });
 const fullDayFormat = new Intl.DateTimeFormat(navigator.language, { weekday: 'short', month: 'short', day: 'numeric' });
+const yearDayFormat = new Intl.DateTimeFormat(navigator.language, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 const dayTimeFormat = new Intl.DateTimeFormat(navigator.language, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 // Watch-local clock times: shift by the record's tz_offset, then format as UTC.
 const watchTimeFormat = new Intl.DateTimeFormat(navigator.language, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
@@ -1602,12 +1598,8 @@ const health = {
   seq: 0,
   loading: false,
   data: null,
-  busy: false,
-  syncError: '',
   allWorkouts: false,
-  syncErrorAt: 0,
   lastRunState: null,
-  pollTimer: null,
   resetTables: false,
   lastProcessing: false,
 };
@@ -1636,11 +1628,12 @@ async function loadHealth() {
     api('health/sleep?' + query),
     api('health/workouts?' + query),
     api('health/profile'),
+    api('health/sleep/scores?' + query),
   ]);
   if (seq !== health.seq) return;
   health.loading = false;
-  const [days_, series, sleep, workouts, profile] = results.map((r) => (r.status === 'fulfilled' ? { ok: true, value: r.value } : { ok: false, error: r.reason }));
-  health.data = { dates, bucket, days: days_, series, sleep, workouts, profile };
+  const [days_, series, sleep, workouts, profile, scores] = results.map((r) => (r.status === 'fulfilled' ? { ok: true, value: r.value } : { ok: false, error: r.reason }));
+  health.data = { dates, bucket, days: days_, series, sleep, workouts, profile, scores };
   $('health-body').setAttribute('aria-busy', 'false');
   renderHealth();
 }
@@ -1678,6 +1671,7 @@ function renderHealth() {
   if (empty || allFailed) return;
 
   renderToday(days, nights, goal);
+  renderStress(days[days.length - 1]);
   renderSteps(data, days, goal);
   renderHeartRate(data, points);
   renderSleep(data, nights);
@@ -1692,7 +1686,7 @@ function renderHealth() {
 function sleepNights(sessions) {
   const nights = new Map();
   for (const s of sessions) {
-    if (!isNum(s.wakeup_time)) continue;
+    if (!isNum(s.wakeup_time) || s.nap) continue;
     const date = watchLocal(s.wakeup_time, s.tz_offset).toISOString().slice(0, 10);
     const night = nights.get(date) || { date, deep: null, light: null, rem: null, awake: null, asleep: null, bed: s.bed_time, wake: s.wakeup_time, tz: s.tz_offset || 0 };
     let staged = 0;
@@ -1769,6 +1763,7 @@ function renderToday(days, nights, goal) {
   tiles.push(
     tile({
       label: resting !== null ? 'Resting heart rate' : 'Heart rate',
+      className: 'tile-heart',
       value: resting !== null ? numberFormat.format(resting) : avg !== null ? numberFormat.format(Math.round(avg)) : null,
       unit: 'bpm',
       note: resting !== null && avg !== null ? `Average ${numberFormat.format(Math.round(avg))} bpm` : resting === null && avg !== null ? 'Average today' : '',
@@ -1776,14 +1771,19 @@ function renderToday(days, nights, goal) {
   );
 
   const night = nights.get(today.date);
-  const sleepMinutes = isNum(today.sleep_minutes) ? today.sleep_minutes : night && isNum(night.asleep) ? night.asleep : null;
-  tiles.push(tile({ label: 'Sleep', value: formatMinutes(sleepMinutes), note: sleepMinutes === null ? '' : 'Last night' }));
+  const sleepMinutes = night && isNum(night.asleep) ? night.asleep : isNum(today.sleep_minutes) ? today.sleep_minutes : null;
+  const score = health.data.scores.ok ? (health.data.scores.value.nights || []).find((n) => n.date === today.date)?.score : null;
+  const sleepTile = tile({ label: 'Sleep score', value: score ? score.total : formatMinutes(sleepMinutes), unit: score ? '/ 100' : '', note: score ? `${score.band} · ${formatMinutes(sleepMinutes) || 'Last night'}` : 'View last night', className: 'tile-sleep' });
+  sleepTile.role = 'button'; sleepTile.tabIndex = 0;
+  sleepTile.addEventListener('click', () => openSleep(today.date));
+  sleepTile.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSleep(today.date); } });
+  tiles.push(sleepTile);
 
   const spo2 = latest(days, 'avg_spo2');
-  tiles.push(tile({ label: 'Blood oxygen', value: spo2 ? decimalFormat.format(spo2.value) : null, unit: '%', note: spo2 ? (spo2.today ? 'Average today' : `Latest, ${dateFormat.format(parseIsoDate(spo2.date))}`) : '' }));
+  tiles.push(tile({ label: 'Blood oxygen', className: 'tile-spo2', value: spo2 ? decimalFormat.format(spo2.value) : null, unit: '%', note: spo2 ? (spo2.today ? 'Average today' : `Latest, ${dateFormat.format(parseIsoDate(spo2.date))}`) : '' }));
 
   const stress = latest(days, 'avg_stress');
-  tiles.push(tile({ label: 'Stress', value: stress ? numberFormat.format(Math.round(stress.value)) : null, unit: 'of 100', note: stress ? (stress.today ? 'Average today' : `Latest, ${dateFormat.format(parseIsoDate(stress.date))}`) : '' }));
+  tiles.push(tile({ label: 'Stress', className: 'tile-stress', value: stress ? numberFormat.format(Math.round(stress.value)) : null, unit: 'of 100', note: stress ? (stress.today ? `${stressBand(stress.value)} · average today` : `Latest, ${dateFormat.format(parseIsoDate(stress.date))}`) : '' }));
 
   $('today-tiles').replaceChildren(...tiles);
 }
@@ -1828,154 +1828,260 @@ function renderSteps(data, days, goal) {
   );
 }
 
-/** Hourly points folded into one point per local day: average, with the day's lowest and highest bucket. */
-function dailyPoints(points) {
-  const days = new Map();
-  for (const p of points) {
-    const key = isoDate(new Date(p.t * 1000));
-    const day = days.get(key) || { sum: 0, n: 0, min: Infinity, max: -Infinity };
-    day.sum += p.value;
-    day.n++;
-    day.min = Math.min(day.min, p.value);
-    day.max = Math.max(day.max, p.value);
-    days.set(key, day);
+function renderHeartRate(data, series) {
+  const date = data.dates.at(-1);
+  // parseIsoDate returns noon, so pin both ends to local midnight.
+  const start = parseIsoDate(date);
+  start.setHours(0, 0, 0, 0);
+  const from = start.getTime() / 1000;
+  const end = parseIsoDate(date);
+  end.setHours(24, 0, 0, 0);
+  const dayPoints = series.filter((p) => p.t >= from && p.t < end.getTime() / 1000);
+  $('hr-day-sub').textContent = `${fullDayFormat.format(parseIsoDate(date))} · ${data.bucket}-minute averages · bpm`;
+  if (!data.series.ok) chartMessage($('hr-day-chart'), 'Could not load heart rate for this day.');
+  else if (!dayPoints.length) chartMessage($('hr-day-chart'), 'No heart rate recorded for this day.');
+  else lineChart($('hr-day-chart'), {
+    points: dayPoints, from, to: end.getTime() / 1000, gap: data.bucket * 60 * 3, dates: [],
+    label: `Heart rate for ${fullDayFormat.format(parseIsoDate(date))}, in beats per minute.`,
+    tip: (i) => tipNodes(dayTimeFormat.format(dayPoints[i].t * 1000), [{ strong: true, text: `${decimalFormat.format(dayPoints[i].value)} bpm` }]),
+  });
+  if (data.series.ok && dayPoints.length) {
+    const svg = $('hr-day-chart').querySelector('svg');
+    const width = Math.max(240, Math.round($('hr-day-chart').clientWidth));
+    const hourFormat = new Intl.DateTimeFormat(navigator.language, { hour: 'numeric' });
+    [0, 6, 12, 18, 24].forEach((hour, i) => axisLabel(svg, PAD.left + (i / 4) * (width - PAD.left - PAD.right), CHART_HEIGHT - 6, hourFormat.format(new Date(2000, 0, 1, hour)), width));
   }
-  return [...days.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([date, day]) => ({ date, t: parseIsoDate(date).getTime() / 1000, value: day.sum / day.n, min: day.min, max: day.max }));
+  const days = data.days.ok ? data.days.value.days || [] : [];
+  const today = days.find((d) => d.date === data.dates.at(-1)) || {};
+  $('hr-today').replaceChildren(...[['Min today', today.min_hr], ['Average', today.avg_hr], ['Max today', today.max_hr]].map(([label, value]) => statCell(label, isNum(value) ? `${Math.round(value)} bpm` : 'No data')));
+  const points = days.filter((d) => isNum(d.resting_hr)).map((d) => ({ t: parseIsoDate(d.date).getTime() / 1000, value: d.resting_hr }));
+  $('hr-sub').textContent = 'Daily resting rate · bpm';
+  if (!data.days.ok) { chartMessage($('hr-chart'), 'Could not load resting heart rate.'); return; }
+  if (!points.length) { chartMessage($('hr-chart'), 'No resting heart rate in this range. It comes from the watch’s daily summary.'); return; }
+  lineChart($('hr-chart'), {
+    points, from: parseIsoDate(data.dates[0]).getTime() / 1000 - 43200, to: parseIsoDate(data.dates.at(-1)).getTime() / 1000 + 43200,
+    gap: 86400 * 1.5, dates: data.dates, label: 'Daily resting heart rate in beats per minute.',
+    tip: (i) => tipNodes(fullDayFormat.format(points[i].t * 1000), [{ strong: true, text: `${points[i].value} bpm resting` }]),
+  });
 }
 
-function renderHeartRate(data, points) {
-  const chart = $('hr-chart');
-  if (!data.series.ok) {
-    $('hr-sub').textContent = '';
-    chartMessage(chart, `Couldn’t load heart rate. ${data.series.error.message || ''}`.trim());
-    return;
-  }
-  if (!points.length) {
-    $('hr-sub').textContent = '';
-    chartMessage(chart, `No heart rate recorded in ${rangeWords(data.dates.length)}.`);
-    return;
-  }
-  const values = points.map((p) => p.value);
-  const lo = Math.round(Math.min(...values));
-  const hi = Math.round(Math.max(...values));
-  const avg = Math.round(values.reduce((a, b) => a + b, 0) / values.length);
-  const first = parseIsoDate(data.dates[0]);
-  first.setHours(0, 0, 0, 0);
-  const end = parseIsoDate(data.dates[data.dates.length - 1]);
-  end.setHours(24, 0, 0, 0);
-  const from = first.getTime() / 1000;
-  const to = Math.min(end.getTime(), Date.now() + data.bucket * 60000) / 1000;
-  const range = `${numberFormat.format(lo)} to ${numberFormat.format(hi)} bpm`;
+function statCell(label, value) {
+  const cell = element('div');
+  cell.append(element('span', 'stat-label', label), element('strong', 'stat-value', value));
+  return cell;
+}
 
-  // Past a week, intraday buckets are too dense to read: show each day's average and range instead.
-  if (data.dates.length > 7) {
-    const daily = dailyPoints(points);
-    $('hr-sub').textContent = `Daily average and range · ${range}`;
-    lineChart(chart, {
-      points: daily,
-      from,
-      to: end.getTime() / 1000,
-      gap: 86400 * 1.5,
-      dates: data.dates,
-      label: `Heart rate, ${rangeWords(data.dates.length)}: daily average with the day's range. Lowest ${lo}, highest ${hi}, overall average ${avg} beats per minute.`,
-      tip: (i) =>
-        tipNodes(fullDayFormat.format(daily[i].t * 1000), [
-          { strong: true, text: `${numberFormat.format(Math.round(daily[i].value))} bpm average` },
-          { text: `Range ${numberFormat.format(Math.round(daily[i].min))} to ${numberFormat.format(Math.round(daily[i].max))}` },
-        ]),
-    });
-    return;
-  }
-
-  const per = data.bucket === 60 ? 'Hourly' : `${data.bucket}-minute`;
-  $('hr-sub').textContent = `${per} averages · ${range}`;
-  lineChart(chart, {
-    points,
-    from,
-    to,
-    gap: data.bucket * 60 * 3,
-    dates: data.dates,
-    label: `Heart rate, ${rangeWords(data.dates.length)}, ${per.toLowerCase()} averages. Lowest ${lo}, highest ${hi}, average ${avg} beats per minute.`,
-    tip: (i) => tipNodes(dayTimeFormat.format(points[i].t * 1000), [{ strong: true, text: `${decimalFormat.format(points[i].value)} bpm` }]),
-  });
+const STRESS_BANDS = ['Relaxed', 'Mild', 'Moderate', 'High'];
+function stressBand(value) { return STRESS_BANDS[value <= 25 ? 0 : value <= 50 ? 1 : value <= 80 ? 2 : 3]; }
+function renderStress(today) {
+  const counts = today.stress_bands || [0, 0, 0, 0];
+  const total = counts.reduce((a, b) => a + b, 0);
+  $('stress-sub').textContent = total ? `${total} measured minutes · ${isNum(today.avg_stress) ? Math.round(today.avg_stress) + ' average' : ''}` : 'No stress readings today.';
+  const track = $('stress-distribution'); track.replaceChildren();
+  counts.forEach((count, i) => { const bar = element('span', 'stress-band-' + i); bar.style.width = `${total ? count * 100 / total : 0}%`; track.append(bar); });
+  track.hidden = !total;
+  $('stress-bands').replaceChildren(...STRESS_BANDS.map((label, i) => {
+    const row = element('li');
+    row.append(element('span', 'swatch stress-band-' + i), element('span', '', `${label} ${['0–25', '26–50', '51–80', '81–100'][i]}`), element('strong', '', total ? `${Math.round(counts[i] * 100 / total)}%` : 'No data'));
+    return row;
+  }));
 }
 
 function renderSleep(data, nights) {
-  const chart = $('sleep-chart');
-  const legend = $('sleep-legend');
-  if (!data.sleep.ok) {
-    $('sleep-sub').textContent = '';
-    legend.replaceChildren();
-    chartMessage(chart, `Couldn’t load sleep. ${data.sleep.error.message || ''}`.trim());
-    $('sleep-table').replaceChildren();
-    return;
-  }
-  const rows = data.dates.map((date) => nights.get(date) || null);
-  const withData = rows.filter(Boolean);
-  if (!withData.length) {
-    $('sleep-sub').textContent = '';
-    legend.replaceChildren();
-    chartMessage(chart, `No sleep recorded in ${rangeWords(data.dates.length)}.`);
-    $('sleep-table').replaceChildren();
-    return;
-  }
-
-  const lastDate = data.dates[data.dates.length - 1];
-  const prevDate = data.dates[data.dates.length - 2];
-  const last = nights.get(lastDate) || nights.get(prevDate) || null;
-  if (last) {
-    const span = `${watchTimeFormat.format(watchLocal(last.bed, last.tz))} to ${watchTimeFormat.format(watchLocal(last.wake, last.tz))}`;
-    const which = last.date === lastDate ? 'Last night' : 'The night before';
-    $('sleep-sub').textContent = `${which}: ${formatMinutes(last.asleep) ? formatMinutes(last.asleep) + ' asleep, ' : ''}${span}`;
-  } else {
-    const asleep = withData.filter((n) => isNum(n.asleep));
-    const avg = asleep.length ? asleep.reduce((a, n) => a + n.asleep, 0) / asleep.length : null;
-    $('sleep-sub').textContent = avg ? `Average ${formatMinutes(avg)} asleep a night` : '';
-  }
-
-  // Legend doubles as the direct label for last night's stages.
-  legend.replaceChildren(
-    ...STAGES.map((stage) => {
-      const item = element('li');
-      item.append(element('span', 'swatch ' + stage.key), document.createTextNode(stage.label));
-      const v = last ? formatMinutes(last[stage.key]) : null;
-      if (v) item.append(element('span', 'legend-value', v));
-      return item;
-    }),
-  );
-
-  const toHours = (v) => (isNum(v) ? v / 60 : null);
-  const asleepNights = withData.filter((n) => isNum(n.asleep));
-  const avg = asleepNights.length ? asleepNights.reduce((a, n) => a + n.asleep, 0) / asleepNights.length : null;
-  columnChart(chart, {
-    dates: data.dates,
-    series: STAGES.map((stage) => ({ cls: 'seg-' + stage.key, values: rows.map((n) => (n ? toHours(n[stage.key]) : null)) })),
-    tickFormat: (t) => `${decimalFormat.format(t)}h`,
-    label: `Sleep per night by stage: deep, light, REM and awake, ${rangeWords(data.dates.length)}. ${withData.length} ${withData.length === 1 ? 'night' : 'nights'} recorded` + (avg ? `, average ${formatMinutes(avg)} asleep.` : '.'),
-    tip: (i) => {
-      const night = rows[i];
-      const title = fullDayFormat.format(parseIsoDate(data.dates[i]));
-      if (!night) return tipNodes(title, [{ strong: true, text: 'No data' }]);
-      const lines = [{ strong: true, text: night.asleep !== null ? `${formatMinutes(night.asleep)} asleep` : 'Sleep recorded' }];
-      for (const stage of [...STAGES].reverse()) {
-        if (isNum(night[stage.key])) lines.push({ swatch: stage.key, text: `${stage.label} ${formatMinutes(night[stage.key])}` });
-      }
-      return tipNodes(title, lines);
-    },
-  });
-  renderTable(
-    $('sleep-table'),
-    ['Night ending', 'Asleep', ...STAGES.map((s) => s.label)],
-    data.dates
-      .map((date, i) => {
-        const n = rows[i];
-        return [fullDayFormat.format(parseIsoDate(date)), n ? formatMinutes(n.asleep) : null, ...STAGES.map((s) => (n ? formatMinutes(n[s.key]) : null))];
-      })
-      .reverse(),
-  );
+  const rows = data.scores.ok ? data.scores.value.nights || [] : [];
+  const last = [...rows].reverse().find((n) => n.score);
+  $('sleep-sub').textContent = last ? `${last.score.total} · ${last.score.band} · ${formatMinutes(last.total_minutes)}` : 'Open a night for stages and details';
+  $('sleep-legend').replaceChildren(...STAGES.map((stage) => {
+    const item = element('li'); item.append(element('span', 'swatch ' + stage.key), document.createTextNode(stage.label));
+    const night = nights.get(data.dates.at(-1));
+    if (night && isNum(night[stage.key])) item.append(element('span', 'legend-value', formatMinutes(night[stage.key])));
+    return item;
+  }));
+  renderScoreTrend($('sleep-chart'), data.scores, data.dates);
+  renderTable($('sleep-table'), ['Night ending', 'Score', 'Asleep', ...STAGES.map((s) => s.label)], data.dates.map((date) => {
+    const n = nights.get(date), score = rows.find((r) => r.date === date)?.score;
+    return [fullDayFormat.format(parseIsoDate(date)), score ? `${score.total} ${score.band}` : null, n ? formatMinutes(n.asleep) : null, ...STAGES.map((s) => n ? formatMinutes(n[s.key]) : null)];
+  }).reverse());
 }
+
+function renderScoreTrend(container, result, dates) {
+  if (!result.ok) { chartMessage(container, 'Could not load sleep scores.'); return; }
+  const nights = result.value.nights || [];
+  const values = dates.map((date) => nights.find((n) => n.date === date)?.score?.total ?? null);
+  if (!values.some(isNum)) { chartMessage(container, 'No scored nights in this range. Scores need a finished sleep of at least 3 hours.'); return; }
+  columnChart(container, {
+    dates, series: [{ cls: 'seg-score', values }], goal: 100, integer: true, tickFormat: (t) => String(t), label: `Sleep score out of 100 over ${dates.length} days. Missing nights are left empty.`,
+    tip: (i) => tipNodes(fullDayFormat.format(parseIsoDate(dates[i])), [{ strong: true, text: isNum(values[i]) ? `${values[i]} · ${nights.find((n) => n.date === dates[i]).score.band}` : 'No scored night' }]),
+  });
+}
+
+const sleepDetail = { seq: 0, date: '', days: 7, data: null, scores: null };
+
+function openSleep(date = isoDate(new Date())) {
+  history.pushState({ view: 'sleep', date }, '');
+  view.scroll.sleep = 0;
+  showView('sleep');
+  $('sleep-detail-title').focus({ preventScroll: true });
+}
+
+function sleepDates(date, count) {
+  const end = parseIsoDate(date);
+  return Array.from({ length: count }, (_, i) => { const d = new Date(end); d.setDate(d.getDate() - count + 1 + i); return isoDate(d); });
+}
+
+async function loadSleepNight(date, trendOnly = false) {
+  const seq = ++sleepDetail.seq;
+  sleepDetail.date = date;
+  const dates = sleepDates(date, sleepDetail.days);
+  $('sleep-date').value = date;
+  $('sleep-date').max = isoDate(new Date());
+  const day = parseIsoDate(date);
+  $('sleep-date-text').textContent = day.getFullYear() === new Date().getFullYear() ? fullDayFormat.format(day) : yearDayFormat.format(day);
+  $('sleep-next').disabled = date >= isoDate(new Date());
+  if (!trendOnly) {
+    $('sleep-detail-body').hidden = true;
+    $('sleep-skeleton').hidden = false;
+    $('sleep-detail-status').textContent = 'Loading night…';
+    $('sleep-detail-retry').hidden = true;
+  }
+  $('sleep-view').setAttribute('aria-busy', 'true');
+  chartMessage($('sleep-detail-trend'), 'Loading scores…');
+  const [night, scores] = await Promise.allSettled([
+    trendOnly ? Promise.resolve(sleepDetail.data) : api('health/sleep/night?date=' + date),
+    api(`health/sleep/scores?from=${dates[0]}&to=${date}`),
+  ]);
+  if (seq !== sleepDetail.seq) return;
+  $('sleep-view').setAttribute('aria-busy', 'false');
+  if (!trendOnly) $('sleep-skeleton').hidden = true;
+  sleepDetail.scores = scores.status === 'fulfilled' ? { ok: true, value: scores.value } : { ok: false, error: scores.reason };
+  renderScoreTrend($('sleep-detail-trend'), sleepDetail.scores, dates);
+  const scored = sleepDetail.scores.ok ? (sleepDetail.scores.value.nights || []).filter((n) => n.score) : [];
+  $('sleep-trend-sub').textContent = scored.length ? `Average ${Math.round(scored.reduce((a, n) => a + n.score.total, 0) / scored.length)} · ${scored.length} scored nights` : '';
+  if (trendOnly) return;
+  if (night.status !== 'fulfilled') {
+    $('sleep-detail-status').textContent = `Could not load this night. ${errorText(night.reason)}`;
+    $('sleep-detail-retry').hidden = false;
+    return;
+  }
+  sleepDetail.data = night.value;
+  renderSleepNight(night.value);
+}
+
+function renderSleepNight(data) {
+  const n = data.night;
+  $('sleep-detail-body').hidden = false;
+  $('sleep-detail-status').textContent = n ? '' : 'No night sleep recorded for this date.';
+  const sections = $('sleep-detail-body').querySelectorAll('.sleep-hero, .sleep-detail-grid > section');
+  sections.forEach((section) => { section.hidden = !n && !section.querySelector('#sleep-naps'); });
+  const naps = data.naps || [];
+  $('sleep-naps').replaceChildren(...(naps.length ? naps.map((nap) => {
+    const row = element('details', 'nap-row');
+    const summary = element('summary', '', `${watchTimeFormat.format(watchLocal(nap.bed_time, nap.tz_offset))} – ${watchTimeFormat.format(watchLocal(nap.wakeup_time, nap.tz_offset))} · ${formatMinutes(nap.total_minutes) || 'Duration unavailable'}`);
+    const chart = element('div', 'chart hypnogram');
+    row.append(summary, chart);
+    row.addEventListener('toggle', () => { if (row.open) drawHypnogram(chart, nap.stages || [], nap.bed_time, nap.wakeup_time, nap.tz_offset); });
+    return row;
+  }) : [element('p', 'card-sub', 'No naps recorded.') ]));
+  if (!n) return;
+  const score = n.score;
+  $('sleep-score').textContent = score ? score.total : '—';
+  $('sleep-band').textContent = score ? score.band : n.finished ? 'No score' : 'Sleep in progress';
+  $('sleep-score-note').textContent = score ? 'out of 100' : 'Scores need a finished sleep of at least 3 hours.';
+  const clock = (t) => watchTimeFormat.format(watchLocal(t, n.tz_offset));
+  $('sleep-night-times').replaceChildren(statCell('Time asleep', formatMinutes(n.total_minutes) || 'No data'), statCell('Fell asleep', clock(n.bed_time)), statCell('Woke up', clock(n.wakeup_time)));
+  $('hypnogram-sub').textContent = `${n.wake_count} ${n.wake_count === 1 ? 'wake-up' : 'wake-ups'} · ${fullDayFormat.format(parseIsoDate(data.date))}`;
+  $('hypnogram-selection').textContent = n.stages.length ? 'Tap a segment for its time and duration.' : 'Stage details were not recorded for this night.';
+  drawHypnogram($('hypnogram'), n.stages, n.bed_time, n.wakeup_time, n.tz_offset, (stage) => {
+    $('hypnogram-selection').textContent = `${stage.kind === 'rem' ? 'REM' : stage.kind[0].toUpperCase() + stage.kind.slice(1)} · ${clock(stage.start)} – ${clock(stage.start + stage.minutes * 60)} · ${formatMinutes(stage.minutes)}`;
+  });
+  const guides = { deep: '10–25%', light: '50–60%', rem: '20–25%', awake: 'Up to 30m' };
+  $('sleep-stage-totals').replaceChildren(...STAGES.map(({ key, label }) => {
+    const row = element('div', 'sleep-stage-row');
+    const title = element('div', 'sleep-stage-label'); title.append(element('span', 'swatch ' + key), document.createTextNode(label));
+    const percent = n.stage_percentages[key];
+    title.append(element('strong', '', isNum(n.stage_totals[key]) ? `${formatMinutes(n.stage_totals[key])} · ${decimalFormat.format(percent)}%` : 'No data'));
+    const track = element('div', 'sleep-stage-track'), fill = element('span', 'seg-' + key);
+    fill.style.width = `${percent || 0}%`; track.append(fill);
+    row.append(title, track, element('p', 'hint', 'Guide ' + guides[key]));
+    return row;
+  }));
+  renderTable($('sleep-segments-table'), ['Start', 'Stage', 'Duration'], n.stages.map((st) => [clock(st.start), st.kind === 'rem' ? 'REM' : st.kind, formatMinutes(st.minutes)]));
+  const names = { deep: 'Deep sleep', light: 'Light sleep', rem: 'REM sleep', bedtime: 'Bedtime', wake_count: 'Wake-ups', last_stage: 'Final stage', regularity: 'Bedtime regularity', awake: 'Time awake' };
+  $('sleep-duration-factor').textContent = score ? `${formatMinutes(score.sleep_minutes)} scored sleep · duration multiplier ×${new Intl.NumberFormat(navigator.language, { maximumFractionDigits: 3 }).format(score.duration_multiplier)}` : 'No score for this night.';
+  $('sleep-factors').replaceChildren(...(score ? score.factors.map((factor) => {
+    const row = element('li');
+    const text = element('span');
+    let detail = '';
+    if (['deep', 'light', 'rem'].includes(factor.key)) detail = `${factor.value}%${factor.assumed ? ' assumed for score' : ''}`;
+    else if (factor.key === 'regularity') detail = factor.assumed ? 'No previous night · neutral allowance' : `${Math.round(factor.value)}m from previous bedtime`;
+    else if (factor.key === 'bedtime') detail = watchTimeFormat.format(new Date(Math.round(factor.value * 60) * 60000));
+    else if (factor.key === 'awake') detail = formatMinutes(factor.value);
+    else if (factor.key === 'wake_count') detail = `${factor.value}${factor.assumed ? ' from stage changes' : ' recorded'}`;
+    else if (factor.key === 'last_stage') detail = { 2: 'Deep', 3: 'Light', 4: 'REM', 5: 'Awake' }[factor.value] || 'Not recorded';
+    text.append(element('span', '', names[factor.key]), element('small', '', detail));
+    row.append(text, element('strong', '', `${factor.points > 0 ? '+' : ''}${decimalFormat.format(factor.points)}`));
+    return row;
+  }) : []));
+  $('sleep-factor-note').textContent = score ? 'Points add up, then the duration multiplier applies. The total rounds down. This is a local estimate.' : '';
+  const hr = n.signals.heart_rate;
+  $('sleep-heart-sub').textContent = hr.points.length ? `${Math.round(hr.avg)} average · ${hr.min}–${hr.max} bpm` : 'No heart rate recorded during this sleep.';
+  if (hr.points.length) {
+    lineChart($('sleep-heart-chart'), { points: hr.points, from: n.bed_time, to: n.wakeup_time, gap: 900, dates: [], label: 'Heart rate during sleep, beats per minute.', tip: (i) => tipNodes(clock(hr.points[i].t), [{ strong: true, text: `${hr.points[i].value} bpm` }]) });
+    const svg = $('sleep-heart-chart').querySelector('svg');
+    svg.append(svgNode('text', { x: PAD.left, y: CHART_HEIGHT - 6 }, clock(n.bed_time)), svgNode('text', { x: Math.max(240, $('sleep-heart-chart').clientWidth) - 6, y: CHART_HEIGHT - 6, 'text-anchor': 'end' }, clock(n.wakeup_time)));
+  } else chartMessage($('sleep-heart-chart'), 'No sleep heart rate data');
+  const quality = [...n.sessions].sort((a, b) => (b.total_minutes || 0) - (a.total_minutes || 0)).find((s) => isNum(s.breathing_quality))?.breathing_quality;
+  const oxygen = n.signals.spo2;
+  $('sleep-breathing').replaceChildren(statCell('Average SpO₂', isNum(oxygen.avg) ? `${decimalFormat.format(oxygen.avg)}%` : 'No data'), statCell('Lowest SpO₂', isNum(oxygen.min) ? `${oxygen.min}%` : 'No data'), statCell('Breathing quality', isNum(quality) ? `${quality} / 100` : 'No data'));
+}
+
+function drawHypnogram(container, stages, bed, wake, tz, select) {
+  if (!stages.length || wake <= bed) { chartMessage(container, 'No sleep stages recorded.'); return; }
+  const width = Math.max(240, container.clientWidth), left = 52, right = width - 6, height = 180;
+  const order = ['awake', 'rem', 'light', 'deep'];
+  const x = (t) => left + (t - bed) / (wake - bed) * (right - left);
+  const y = (kind) => 18 + order.indexOf(kind) * 39;
+  const clock = (t) => watchTimeFormat.format(watchLocal(t, tz));
+  const svg = svgNode('svg', { viewBox: `0 0 ${width} ${height}`, height, role: 'img', 'aria-label': `Sleep stages from ${clock(bed)} to ${clock(wake)}. Awake, REM, light and deep rows. Stage timeline is available in the table.` });
+  order.forEach((kind) => {
+    svg.append(svgNode('line', { x1: left, x2: right, y1: y(kind), y2: y(kind), class: 'grid' }), svgNode('text', { x: 0, y: y(kind) + 4 }, kind === 'rem' ? 'REM' : kind[0].toUpperCase() + kind.slice(1)));
+  });
+  let previous = null;
+  stages.forEach((stage) => {
+    if (!order.includes(stage.kind)) return;
+    const start = Math.max(bed, stage.start), end = Math.min(wake, stage.start + stage.minutes * 60);
+    if (end <= start) return;
+    if (previous && previous.start + previous.minutes * 60 === start) svg.append(svgNode('line', { x1: x(start), x2: x(start), y1: y(previous.kind), y2: y(stage.kind), class: 'sleep-stage-connector' }));
+    const rect = svgNode('rect', { x: x(start), y: y(stage.kind) - 6, width: Math.max(1, x(end) - x(start)), height: 12, rx: 2, class: 'seg-' + stage.kind });
+    rect.append(svgNode('title', {}, `${stage.kind}: ${clock(start)} – ${clock(end)}, ${formatMinutes(stage.minutes)}`));
+    if (select) rect.addEventListener('click', () => select(stage));
+    svg.append(rect); previous = stage;
+  });
+  for (let i = 0; i <= 2; i++) {
+    const t = bed + (wake - bed) * i / 2;
+    svg.append(svgNode('text', { x: x(t), y: 174, 'text-anchor': i === 0 ? 'start' : i === 2 ? 'end' : 'middle' }, clock(t)));
+  }
+  container.replaceChildren(svg);
+}
+
+$('open-sleep').addEventListener('click', () => openSleep());
+$('sleep-back').addEventListener('click', () => history.back());
+$('sleep-detail-retry').addEventListener('click', () => loadSleepNight(sleepDetail.date));
+$('sleep-date').addEventListener('change', () => {
+  if (!$('sleep-date').value || $('sleep-date').value > isoDate(new Date())) return;
+  history.replaceState({ view: 'sleep', date: $('sleep-date').value }, '');
+  loadSleepNight($('sleep-date').value);
+});
+for (const [id, delta] of [['sleep-prev', -1], ['sleep-next', 1]]) $(id).addEventListener('click', () => {
+  const date = parseIsoDate(sleepDetail.date); date.setDate(date.getDate() + delta);
+  history.replaceState({ view: 'sleep', date: isoDate(date) }, ''); loadSleepNight(isoDate(date));
+});
+$('sleep-trend-range').addEventListener('click', (e) => {
+  const button = e.target.closest('[data-days]'); if (!button) return;
+  sleepDetail.days = Number(button.dataset.days);
+  $('sleep-trend-range').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === button)));
+  loadSleepNight(sleepDetail.date, true);
+});
 
 const SPORT_ACRONYMS = new Set(['HIIT', 'BMX', 'ATV']);
 
@@ -2067,115 +2173,153 @@ function healthStatusInfo() {
     // The watch re-authenticates on its own; that is a wait, not a failure.
     connecting: watchState === 'connecting',
     running: Boolean(h.state && h.state !== 'idle'),
+    processing: Boolean(ingest.running),
     pending: isNum(ingest.pending) && ingest.pending > 0 ? Math.round(ingest.pending) : 0,
-    ingestError: typeof ingest.last_error === 'string' && ingest.last_error.trim() ? ingest.last_error.trim() : '',
   };
 }
 
 function renderHealthEmpty() {
   const info = healthStatusInfo();
   const connected = info && info.connected;
-  let text = 'Connect the watch on the Notes tab, then tap Sync now. Steps, heart rate and sleep show up here after the first sync.';
+  let text = 'Tap Sync above to connect the watch and copy steps, heart rate and sleep.';
   if (info && (info.running || info.pending)) text = 'Syncing with the watch. Your data shows up here when it finishes.';
-  else if (info && info.connecting) text = 'Connecting to the watch. Tap Sync now once it’s connected.';
-  else if (connected) text = 'Tap Sync now to copy steps, heart rate and sleep from the watch.';
+  else if (info && info.connecting) text = 'Connecting to the watch. Sync above checks notes and health together.';
+  else if (connected) text = 'Tap Sync above to copy steps, heart rate and sleep from the watch.';
   $('health-empty-text').textContent = text;
-  $('health-empty-go').hidden = Boolean(connected || (info && info.connecting));
 }
 
-function renderHealthSync() {
-  const info = healthStatusInfo();
-  if (!info) return;
-  const { h, connected, connecting, running, pending, ingestError } = info;
-  // The inline sync error lasts until a run starts or a minute passes.
-  if (running || Date.now() - health.syncErrorAt > 60000) health.syncError = '';
-  const card = $('health-sync');
-  const lastOk = isNum(h.last_success_at) && h.last_success_at > 0 ? h.last_success_at : 0;
-  const lastError = isNum(h.last_error_at) && h.last_error_at > lastOk && h.last_error ? h.last_error_at : 0;
+const syncUi = { error: '', polling: false };
 
-  let tone = 'idle';
-  let title = 'Not synced yet';
-  let detail = '';
-  if (running || health.busy) {
-    tone = 'busy';
-    title = 'Syncing health data…';
-    detail = h.message && h.message !== 'Idle' ? h.message : '';
-    if (pending) detail = (detail ? detail.replace(/[.\s…]+$/, '') + ' · ' : '') + `Processing ${numberFormat.format(pending)} ${pending === 1 ? 'file' : 'files'}`;
-  } else if (lastError) {
-    tone = 'error';
-    title = `Last sync failed ${relativeTime(lastError)}`;
-    detail = String(h.last_error).replace(/[.\s]+$/, '') + '.';
-  } else if (pending) {
-    // Downloaded files are still being read into the database.
-    tone = 'busy';
-    title = `Processing ${numberFormat.format(pending)} ${pending === 1 ? 'file' : 'files'}…`;
-    detail = lastOk ? `Last synced ${relativeTime(lastOk)}.` : '';
-  } else if (ingestError) {
-    tone = 'error';
-    title = 'Couldn’t process some synced data';
-    detail = ingestError.replace(/[.\s]+$/, '') + '.' + (lastOk ? ` Last synced ${relativeTime(lastOk)}.` : '');
-  } else if (lastOk) {
-    tone = 'ok';
-    title = `Last synced ${relativeTime(lastOk)}`;
+async function refreshSync() {
+  if (!state.token) return;
+  state.status = await api('status');
+  state.sync = state.status.sync;
+  renderSync();
+  renderWatch();
+}
+
+setInterval(async () => {
+  const info = healthStatusInfo();
+  if (syncUi.polling || document.hidden || !canPoll() || !(state.sync?.running || info?.running || info?.processing)) return;
+  syncUi.polling = true;
+  const wasRunning = state.sync?.running;
+  try {
+    await refreshSync();
+    if (wasRunning && !state.sync?.running) {
+      quietRefresh();
+      if (view.current === 'health') loadHealth();
+    }
+  } catch {
+    // Keep the last phase visible until the phone answers again.
+  } finally {
+    syncUi.polling = false;
   }
-  if (health.syncError && !running && !health.busy) {
+}, 1000);
+
+function renderSync() {
+  const job = state.sync || {};
+  if (job.running) syncUi.error = '';
+  const info = healthStatusInfo();
+  const running = job.running || state.busy.sync || Boolean(info && (info.running || info.processing));
+  const card = $('sync-control');
+  let tone = running ? 'busy' : job.state === 'failed' ? 'error' : job.last_success_at ? 'ok' : 'idle';
+  let title = 'Not synced yet';
+  let detail = 'Sync notes and health together';
+  // Routine details (timestamps, scope) stay for screen readers; anything the user must act on shows.
+  let showDetail = false;
+  if (running) {
+    title = state.busy.sync ? 'Starting sync…' : job.running ? job.message : info.running ? info.h.message : 'Processing health files';
+    detail = 'Notes and health';
+  } else if (job.state === 'failed') {
+    title = 'Sync failed';
+    detail = job.error;
+    showDetail = true;
+  } else if (job.last_success_at) {
+    title = `Synced ${relativeTime(job.last_success_at)}`;
+  }
+  if (!running && job.last_success_at) {
+    detail = (job.state === 'failed' ? job.error + ' ' : '') + `Last sync: ${longDateFormat.format(job.last_success_at)}.`;
+  }
+  if (!job.running && !state.busy.sync && info) {
+    const h = info.h;
+    const notes = state.status.notes_sync || {};
+    const ingest = h.ingest || {};
+    const errors = job.state === 'failed' && job.error ? [job.error] : [];
+    if (h.last_error && !(job.state === 'failed' && job.error?.includes(h.last_error)) && h.last_error_at > Math.max(h.last_success_at || 0, job.last_success_at || 0)) errors.push(`Last sync failed: ${h.last_error}`);
+    if (ingest.last_error && info.pending) errors.push(`Couldn't process some synced data: ${ingest.last_error}`);
+    if (h.deferred) errors.push(`${h.deferred} files were left for the next sync.`);
+    if (notes.state === 'error' && notes.at > (job.last_success_at || 0)) errors.push(notes.message);
+    if (!running && errors.length) {
+      tone = 'error';
+      title = 'Sync needs attention';
+      detail = errors.join(' ');
+      showDetail = true;
+    } else if (!running && h.last_success_at > (job.last_success_at || 0) && job.state !== 'failed') {
+      tone = 'ok';
+      title = `Health synced ${relativeTime(h.last_success_at)}`;
+      detail = `Last health sync: ${longDateFormat.format(h.last_success_at)}.`;
+    }
+    if (!running) {
+      const skipped = job.skipped?.length ? job.skipped : h.skipped || [];
+      if (skipped.length) {
+        detail += ' ' + skipped.join('. ') + '.';
+        showDetail = true;
+      }
+      if (info.connecting) {
+        title = 'Connecting to watch…';
+        detail = 'Waiting for the watch to connect. ' + detail;
+      } else if (!info.connected) {
+        title = 'Watch not connected';
+        detail = (state.status.watch?.error ? state.status.watch.error + ' ' : '') + detail;
+        if (state.status.watch?.error) showDetail = true;
+      }
+    }
+  }
+  if (syncUi.error) {
     tone = 'error';
-    title = 'Couldn’t start a sync';
-    detail = health.syncError;
-  } else if (!running && connecting) {
-    detail = (detail ? detail + ' ' : '') + 'Connecting to the watch…';
-  } else if (!running && !connected) {
-    detail = (detail ? detail + ' ' : '') + 'Watch not connected. Connect it on the Notes tab to sync.';
-  } else if (!running && isNum(h.deferred) && h.deferred > 0) {
-    detail = (detail ? detail + ' ' : '') + 'Some files were left for the next sync.';
+    title = 'Could not start sync';
+    detail = syncUi.error;
+    showDetail = true;
+  }
+  if (!state.reachable) {
+    tone = 'error';
+    title = 'Sync status unavailable';
+    detail = offlineMessage();
+    showDetail = true;
   }
   card.dataset.state = tone;
-  $('health-sync-title').textContent = title;
-  $('health-sync-detail').textContent = detail;
+  card.dataset.detail = showDetail ? 'shown' : 'quiet';
+  $('sync-title').textContent = title;
+  $('sync-detail').textContent = detail;
+  const button = $('sync-now');
+  button.disabled = running;
+  button.classList.toggle('busy', running);
+  button.querySelector('span').textContent = running ? 'Syncing' : tone === 'error' ? 'Retry' : 'Sync';
 
-  const button = $('health-sync-now');
-  // Stays enabled without a watch: status can be stale, and the server's answer is shown inline.
-  button.disabled = running || health.busy;
-  button.classList.toggle('busy', running || health.busy);
-  button.querySelector('span').textContent = running || health.busy ? 'Syncing…' : 'Sync now';
-
-  // A finished run or finished processing brings new data: reload what the charts show.
-  const finishedRun = health.lastRunState && health.lastRunState !== 'idle' && !running;
-  const finishedProcessing = health.lastProcessing && !pending;
-  if ((finishedRun || finishedProcessing) && view.current === 'health') loadHealth();
-  health.lastRunState = h.state || 'idle';
-  health.lastProcessing = pending > 0;
-
-  clearTimeout(health.pollTimer);
-  if ((running || pending) && view.current === 'health') {
-    health.pollTimer = setTimeout(() => {
-      if (!document.hidden && canPoll()) quietRefresh();
-    }, 2500);
+  if (info) {
+    const finishedRun = health.lastRunState && health.lastRunState !== 'idle' && !info.running;
+    const finishedProcessing = health.lastProcessing && !info.pending;
+    if ((finishedRun || finishedProcessing) && view.current === 'health') loadHealth();
+    health.lastRunState = info.h.state || 'idle';
+    health.lastProcessing = info.pending > 0;
   }
-
   if (view.current === 'health' && !health.data && !health.loading) loadHealth();
-  if (view.current === 'settings' && !settings.loaded && !settings.loading) loadSettings();
   if (!$('health-empty').hidden) renderHealthEmpty();
 }
 
-$('health-sync-now').addEventListener('click', async () => {
-  health.busy = true;
-  health.syncError = '';
-  renderHealthSync();
+$('sync-now').addEventListener('click', async () => {
+  if (state.busy.sync || (state.sync && state.sync.running)) return;
+  state.busy.sync = true;
+  syncUi.error = '';
+  renderSync();
   try {
-    const result = await api('health/sync', 'POST', {});
-    if (result.started === false) notice('A health sync is already running');
-    if (result.health && state.status) state.status.health = result.health;
-    await quietRefresh();
+    const result = await api('sync', 'POST', {});
+    state.sync = result.sync;
   } catch (error) {
-    if (error.status === 400) {
-      const text = String(error.message || '').replace(/[.\s]+$/, '');
-      health.syncError = /connect the watch/i.test(text) ? 'Connect the watch on the Notes tab first.' : text + '.';
-      health.syncErrorAt = Date.now();
-    } else report(error);
+    if (error.status !== 401) syncUi.error = error.message;
   } finally {
-    health.busy = false;
-    renderHealthSync();
+    state.busy.sync = false;
+    renderSync();
   }
 });
 
@@ -2198,7 +2342,6 @@ function renderRange() {
 renderRange();
 
 $('health-retry').addEventListener('click', () => loadHealth());
-$('health-empty-go').addEventListener('click', () => goToView('notes'));
 $('profile-callout-go').addEventListener('click', () => goToView('settings'));
 
 // Charts are drawn at the container's width; redraw when it changes.
@@ -2701,6 +2844,10 @@ function foldMemory() {
 function applyFolds() {
   const saved = foldMemory();
   document.querySelectorAll('details.fold').forEach((fold) => {
+    if (fold.id === 'sec-faces') {
+      fold.querySelector('summary').tabIndex = 0;
+      return;
+    }
     fold.open = !isMobile() || Boolean(saved[fold.dataset.fold]);
     // On wide screens every section stays open, so the heading is not a control.
     fold.querySelector('summary').tabIndex = isMobile() ? 0 : -1;
@@ -2709,7 +2856,7 @@ function applyFolds() {
 
 document.querySelectorAll('details.fold').forEach((fold) => {
   fold.querySelector('summary').addEventListener('click', (event) => {
-    if (!isMobile()) event.preventDefault();
+    if (!isMobile() && fold.id !== 'sec-faces') event.preventDefault();
   });
   fold.addEventListener('toggle', () => {
     if (!isMobile()) return;
@@ -2988,7 +3135,7 @@ function onFeatureStatus() {
   if (!state.status) return;
   // The face rows' buttons depend on whether an install runs; rebuild them only when that changes.
   const installing = faceInstallRunning();
-  if (installing !== faceInstall.wasRunning) {
+  if (installing !== faceInstall.wasRunning || faces.renderedLink !== linkState()) {
     faceInstall.wasRunning = installing;
     renderFaces();
   } else renderFaceInstall();
@@ -3772,7 +3919,7 @@ $('sleep-save').addEventListener('click', () => {
 
 /* ---------- Settings: watch faces ---------- */
 
-const faces = { data: null, error: null, busyId: null, armed: null, armTimer: 0 };
+const faces = { data: null, error: null, busyId: null, armed: null, armTimer: 0, renderedLink: null };
 
 async function loadFaces({ refresh: fromWatch = false } = {}) {
   try {
@@ -3786,6 +3933,7 @@ async function loadFaces({ refresh: fromWatch = false } = {}) {
 }
 
 function renderFaces() {
+  faces.renderedLink = linkState();
   const data = faces.data;
   const connected = watchConnected();
   const list = $('face-list');
@@ -3797,17 +3945,28 @@ function renderFaces() {
   if (faces.error && !items) {
     note = `Couldn’t load watch faces. ${errorText(faces.error)}`;
     tone = 'error';
-  } else if (!data) note = 'Loading…';
+  } else if (!data) note = '';
   else if (data.supported === false) {
     note = 'This watch didn’t share its faces.';
     tone = 'warn';
   } else if (!connected) note = 'Connect the watch to see its faces.';
   else if (!items) note = 'No reply from the watch yet. Tap Refresh to ask again.';
   setNote('faces-note', note, tone);
-  $('faces-count').textContent = items ? `${items.length} ${items.length === 1 ? 'face' : 'faces'}` : '';
+  $('faces-count').textContent = items ? `${items.length} ${items.length === 1 ? 'face' : 'faces'}` : !data && !faces.error ? 'Loading…' : '';
   const active = items ? items.find((f) => f.active) : null;
   setSummary('faces-sum', data && data.supported === false ? 'Not on this watch' : items ? (active ? `${active.name || 'Face ' + active.id} is on` : `${items.length} faces`) : connected ? '' : 'Watch not connected');
   renderFaceInstall();
+  const loading = !data && !faces.error;
+  list.setAttribute('aria-busy', String(loading));
+  if (loading) {
+    list.replaceChildren(...Array.from({ length: 4 }, () => {
+      const item = element('li', 'face-card face-skeleton');
+      item.setAttribute('aria-hidden', 'true');
+      item.append(element('span', 'face-preview sk'), element('span', 'sk sk-face-name'), element('span', 'sk sk-face-button'));
+      return item;
+    }));
+    return;
+  }
   if (!items || !connected) {
     list.replaceChildren();
     return;
@@ -3816,8 +3975,9 @@ function renderFaces() {
 }
 
 function faceRow(face) {
-  const item = element('li', 'face-row');
+  const item = element('li', 'face-card');
   const name = face.name || `Face ${face.id}`;
+  item.append(facePreview(face.id, 0, name));
   const text = element('span', 'face-name', name);
   item.append(text);
   if (face.active) {
@@ -3873,6 +4033,11 @@ function faceRow(face) {
 async function faceAction(face, action) {
   faces.busyId = face.id;
   setStatusLine('faces-status', '');
+  // A finished install's "is on the watch now" goes stale once another face is chosen.
+  if (!faceInstallRunning()) {
+    faceInstall.watched = null;
+    faceInstall.error = '';
+  }
   renderFaces();
   const name = face.name || `Face ${face.id}`;
   try {
@@ -3896,13 +4061,199 @@ $('faces-refresh').addEventListener('click', async () => {
   renderFaces();
 });
 
+const faceCatalog = { items: [], page: 0, more: true, loading: false, error: '', selected: null, detailSeq: 0, starting: false, shownJob: null, installError: '' };
+const faceBitmaps = new Map();
+const facePreviewLoads = new WeakMap();
+let faceImageQueue = Promise.resolve();
+
+function facePreview(id, index, name) {
+  const preview = element('div', 'face-preview');
+  const placeholder = element('span', 'face-placeholder', name);
+  const canvas = document.createElement('canvas');
+  canvas.width = 320;
+  canvas.height = 385;
+  canvas.hidden = true;
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', `${name} preview`);
+  preview.append(placeholder, canvas);
+  queueFacePreview(preview, id, index);
+  return preview;
+}
+
+function queueFacePreview(preview, id, index) {
+  const [placeholder, canvas] = preview.children;
+  if (!facePreviewLoads.has(preview)) facePreviewLoads.set(preview, { pending: false, attempts: 0 });
+  const load = facePreviewLoads.get(preview);
+  if (load.pending || !canvas.hidden || load.attempts >= 4) return;
+  load.pending = true;
+  let retry = false;
+  const key = `${id}/${index}`;
+  faceImageQueue = faceImageQueue.catch(() => {}).then(async () => {
+    if (!canvas.isConnected || view.current !== 'settings' || !$('sec-faces').open) return;
+    let bitmap = faceBitmaps.get(key);
+    if (!faceBitmaps.has(key)) {
+      load.attempts++;
+      const response = await fetch(`/api/watch-faces/catalog/${encodeURIComponent(id)}/preview/${index}`, { headers: { Authorization: 'Bearer ' + state.token } });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        if (/not in the catalog|no preview/.test(error.error || '')) faceBitmaps.set(key, null);
+        else retry = [409, 503].includes(response.status) && load.attempts < 4;
+        return;
+      }
+      bitmap = await createImageBitmap(await response.blob());
+      faceBitmaps.set(key, bitmap);
+    }
+    if (!bitmap || !canvas.isConnected) return;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, 320, 385);
+    placeholder.hidden = true;
+    canvas.hidden = false;
+  }).catch(() => {}).finally(() => {
+    if (retry) {
+      setTimeout(() => {
+        load.pending = false;
+        queueFacePreview(preview, id, index);
+      }, 1000 * 2 ** (load.attempts - 1));
+    } else load.pending = false;
+  });
+}
+
+async function loadFaceCatalog() {
+  if (view.current !== 'settings' || !$('sec-faces').open || faceCatalog.loading || !faceCatalog.more) return;
+  faceCatalog.loading = true;
+  faceCatalog.error = '';
+  renderFaceCatalog();
+  try {
+    const page = await api(`watch-faces/catalog?page=${faceCatalog.page + 1}&size=12`, 'GET', undefined, { timeout: 30000 });
+    const known = new Set(faceCatalog.items.map((face) => face.id));
+    faceCatalog.items.push(...page.faces.filter((face) => !known.has(face.id)));
+    faceCatalog.page = page.page;
+    faceCatalog.more = page.has_more;
+  } catch (error) {
+    faceCatalog.error = errorText(error);
+  } finally {
+    faceCatalog.loading = false;
+    renderFaceCatalog();
+  }
+}
+
+function renderFaceCatalog() {
+  const list = $('catalog-list');
+  // Keep loaded canvases and focus in place when another catalog page arrives.
+  const present = new Map([...list.children].map((item) => [item.dataset.id, item]));
+  for (const face of faceCatalog.items) {
+    if (present.has(face.id)) {
+      queueFacePreview(present.get(face.id).querySelector('.face-preview'), face.id, 0);
+      continue;
+    }
+    const card = element('li', 'face-card');
+    card.dataset.id = face.id;
+    const button = element('button', 'face-catalog-card');
+    button.type = 'button';
+    button.setAttribute('aria-label', `View ${face.name}`);
+    button.append(facePreview(face.id, 0, face.name), element('span', 'face-name', face.name), element('span', 'face-catalog-size', fileSizeText(face.size)));
+    button.addEventListener('click', () => openFaceDetail(face));
+    card.append(button);
+    list.append(card);
+  }
+  $('catalog-note').textContent = faceCatalog.error || (faceCatalog.loading ? 'Loading Xiaomi catalog…' : !faceCatalog.items.length && !faceCatalog.more ? 'No faces are available right now.' : '');
+  $('catalog-note').hidden = !$('catalog-note').textContent;
+  $('catalog-more').disabled = faceCatalog.loading;
+  $('catalog-more').hidden = !faceCatalog.more;
+  $('catalog-more').textContent = faceCatalog.loading ? 'Loading…' : faceCatalog.error ? 'Try again' : faceCatalog.page ? 'Load more faces' : 'Browse catalog';
+}
+
+async function openFaceDetail(face) {
+  const seq = ++faceCatalog.detailSeq;
+  faceCatalog.selected = face;
+  faceCatalog.shownJob = null;
+  faceCatalog.installError = '';
+  $('face-detail-title').textContent = face.name;
+  $('face-detail-description').textContent = 'Loading details…';
+  $('face-detail-previews').replaceChildren(facePreview(face.id, 0, face.name));
+  $('face-detail-status').textContent = '';
+  $('face-detail').showModal();
+  history.pushState({ view: view.current, sheet: 'face' }, '');
+  renderCatalogInstall();
+  try {
+    const detail = await api(`watch-faces/catalog/${encodeURIComponent(face.id)}`, 'GET', undefined, { timeout: 30000 });
+    if (seq !== faceCatalog.detailSeq) return;
+    faceCatalog.selected = detail;
+    $('face-detail-description').textContent = [detail.introduction, fileSizeText(detail.size), 'Keep the watch charged and close by.'].filter(Boolean).join(' · ');
+    $('face-detail-previews').replaceChildren(...(detail.previews.length ? detail.previews : [null]).map((_, i) => facePreview(detail.id, i, detail.name)));
+  } catch (error) {
+    if (seq === faceCatalog.detailSeq) $('face-detail-description').textContent = errorText(error);
+  }
+}
+
+function renderCatalogInstall() {
+  const face = faceCatalog.selected;
+  if (!face) return;
+  const job = serverFaceInstall();
+  const installed = faces.data && Array.isArray(faces.data.faces) && faces.data.faces.some((item) => item.id === face.id);
+  const button = $('face-detail-install');
+  button.disabled = !watchConnected() || faceInstallRunning() || faceCatalog.starting || installed;
+  button.textContent = installed ? 'Already on your watch' : !watchConnected() ? 'Connect the watch to install' : faceCatalog.starting ? 'Starting…' : 'Install on watch';
+  const shownJob = job && job.id === face.id ? job.job_id : null;
+  if (faceCatalog.shownJob !== shownJob) {
+    faceCatalog.shownJob = shownJob;
+    faceCatalog.installError = '';
+    $('face-detail-status').textContent = '';
+  }
+  if (faceCatalog.installError) {
+    $('face-detail-status').textContent = faceCatalog.installError;
+    return;
+  }
+  if (job && job.id === face.id) {
+    const labels = { downloading: `Downloading… ${job.percent || 0}%`, verifying: 'Checking download…', uploading: `Uploading… ${job.percent || 0}%`, installing: 'Verifying on the watch…', activating: 'Activating on the watch…', done: 'Installed on your watch', failed: job.error || 'Installation failed. Try again.' };
+    $('face-detail-status').textContent = labels[job.state] || job.state;
+  }
+}
+
+$('catalog-more').addEventListener('click', loadFaceCatalog);
+$('sec-faces').addEventListener('toggle', () => {
+  if (view.current !== 'settings' || !$('sec-faces').open) return;
+  renderFaces();
+  renderFaceCatalog();
+  if (faceCatalog.page === 0) loadFaceCatalog();
+});
+function closeFaceDetail() {
+  $('face-detail').close();
+  if (history.state && history.state.sheet === 'face') history.back();
+}
+
+$('face-detail-close').addEventListener('click', closeFaceDetail);
+$('face-detail').addEventListener('cancel', (event) => { event.preventDefault(); closeFaceDetail(); });
+window.addEventListener('popstate', () => {
+  if ($('face-detail').open && (!history.state || history.state.sheet !== 'face')) $('face-detail').close();
+});
+$('face-detail').addEventListener('close', () => { faceCatalog.detailSeq++; });
+$('face-detail-install').addEventListener('click', async () => {
+  const face = faceCatalog.selected;
+  if (!face || faceCatalog.starting || faceInstallRunning()) return;
+  faceCatalog.starting = true;
+  renderCatalogInstall();
+  try {
+    const result = await api(`watch-faces/catalog/${encodeURIComponent(face.id)}/install`, 'POST', {}, { timeout: 15000 });
+    const status = featureStatus('watch_faces');
+    if (status) status.install = result.install;
+    faceInstall.watched = result.install.job_id;
+    faceInstall.error = '';
+    renderFaces();
+  } catch (error) {
+    faceCatalog.installError = errorText(error);
+  } finally {
+    faceCatalog.starting = false;
+    renderCatalogInstall();
+  }
+});
+
 /* ---------- Settings: installing a watch face ---------- */
 
 const FACE_MAX_BYTES = 6000000;
 /*
  * phase: idle, confirm (waiting for the second tap), sending (reading the file and starting the install).
  * Once the server has the file, its watch_faces.install in /api/status drives the progress.
- * watched: started_at of the server install this page saw running; only that one's result is shown.
+ * watched: job_id of the server install this page saw running; only that one's result is shown.
  */
 const faceInstall = { phase: 'idle', file: null, info: null, error: '', unknownConfirmed: false, watched: null, lastState: '', wasRunning: false, pollTimer: 0 };
 
@@ -3913,7 +4264,7 @@ function serverFaceInstall() {
 
 function faceInstallRunning() {
   const job = serverFaceInstall();
-  return faceInstall.phase === 'sending' || Boolean(job && (job.state === 'uploading' || job.state === 'activating'));
+  return faceInstall.phase === 'sending' || Boolean(job && ['downloading', 'verifying', 'uploading', 'installing', 'activating'].includes(job.state));
 }
 
 function watchBattery() {
@@ -4064,7 +4415,7 @@ async function startFaceInstall() {
     const result = await api('watch-faces/upload', 'POST', { data }, { timeout: 60000 });
     if (Array.isArray(result.faces)) faces.data = result;
     if (result.install && typeof result.install === 'object') {
-      faceInstall.watched = result.install.started_at;
+      faceInstall.watched = result.install.job_id;
       const s = featureStatus('watch_faces');
       if (s) s.install = result.install;
     }
@@ -4087,11 +4438,11 @@ function renderFaceInstall() {
   const connected = watchConnected();
   const job = serverFaceInstall();
   const running = faceInstallRunning();
-  if (job && (job.state === 'uploading' || job.state === 'activating')) faceInstall.watched = job.started_at;
-  const mine = Boolean(job && faceInstall.watched !== null && job.started_at === faceInstall.watched);
+  if (job && ['downloading', 'verifying', 'uploading', 'installing', 'activating'].includes(job.state)) faceInstall.watched = job.job_id;
+  const mine = Boolean(job && faceInstall.watched !== null && job.job_id === faceInstall.watched);
 
   // When this page's install ends, the face list has changed on the watch.
-  const jobState = job ? `${job.started_at}:${job.state}` : '';
+  const jobState = job ? `${job.job_id}:${job.state}` : '';
   if (faceInstall.lastState && jobState !== faceInstall.lastState && mine && (job.state === 'done' || job.state === 'failed')) loadFaces();
   faceInstall.lastState = jobState;
 
@@ -4127,6 +4478,11 @@ function renderFaceInstall() {
     if (faceInstall.phase !== 'sending' && job.state === 'uploading') {
       percent = isNum(job.percent) ? Math.max(0, Math.min(100, Math.round(job.percent))) : 0;
       label = `Uploading ${name}… ${percent}%`;
+    } else if (faceInstall.phase !== 'sending' && job.state === 'downloading') {
+      percent = isNum(job.percent) ? job.percent : 0;
+      label = `Downloading ${name}… ${percent}%`;
+    } else if (faceInstall.phase !== 'sending' && ['verifying', 'installing'].includes(job.state)) {
+      label = `Verifying ${name}…`;
     } else if (faceInstall.phase !== 'sending') {
       label = `Switching the watch to ${name}…`;
     }
@@ -4161,6 +4517,7 @@ function renderFaceInstall() {
   if (text) {
     result.append(svgIcon(tone === 'ok' ? 'check' : 'alert'), element('span', '', text));
   }
+  renderCatalogInstall();
 
   clearTimeout(faceInstall.pollTimer);
   if (running && faceInstall.phase !== 'sending' && view.current === 'settings') {
@@ -5473,4 +5830,4 @@ renderHealthConnect();
 
 loadIntoEditor(null);
 showView(viewFromHistory(), { initial: true });
-attempt(refresh);
+attempt(() => refresh());

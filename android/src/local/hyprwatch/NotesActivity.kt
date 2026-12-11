@@ -42,9 +42,9 @@ import java.util.concurrent.TimeUnit
 
 /** Behind the status bar, navigation bar, WebView and permission screens. */
 private const val LIGHT_BACKGROUND = 0xffccc8b1.toInt()
-private const val DARK_BACKGROUND = 0xff2f2d26.toInt()
+private const val DARK_BACKGROUND = 0xff000000.toInt()
 private const val LIGHT_INK = 0xff211f1b.toInt()
-private const val DARK_INK = 0xffd1cdb7.toInt()
+private const val DARK_INK = 0xffffffff.toInt()
 
 private const val APP_URL = "http://127.0.0.1:8766/"
 

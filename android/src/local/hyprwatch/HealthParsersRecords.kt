@@ -36,7 +36,7 @@ sealed interface HealthData {
     /** ACTIVITY/DAILY/SUMMARY. */
     data class Daily(val summary: DailySummary) : HealthData
 
-    /** ACTIVITY/SLEEP (one session) or ACTIVITY/SLEEP_STAGES (zero or one; empty when the watch sent no data). */
+    /** Sleep sessions, including naps. */
     data class Sleep(val sessions: List<SleepSession>) : HealthData
 
     /** ACTIVITY/MANUAL_SAMPLES. */
@@ -125,6 +125,11 @@ data class SleepStage(
     val durationMinutes: Int?,
 )
 
+data class SleepSignal(val time: Long, val kind: String, val value: Double)
+
+/** Undecoded respiration/RR payloads, retained until their units and layout are known. */
+data class SleepPacket(val time: Long, val type: Int, val hex: String)
+
 data class SleepSession(
     val bedTime: Long,
     val wakeupTime: Long,
@@ -134,7 +139,7 @@ data class SleepSession(
     /** v5 ACTIVITY/SLEEP "into bed" time, about 30 min before [bedTime]. */
     val intoBedTime: Long?,
     /** v4+ ACTIVITY/SLEEP. */
-    val sleepQuality: Int?,
+    val breathingQuality: Int?,
     val totalMinutes: Int?,
     val deepMinutes: Int?,
     val lightMinutes: Int?,
@@ -143,6 +148,14 @@ data class SleepSession(
     val stages: List<SleepStage>,
     /** The stage packet stream ended mid-packet; GB then drops all stages, and so does this parser. */
     val stagesDropped: Boolean,
+    val nap: Boolean = false,
+    val wakeCount: Int? = null,
+    val signals: List<SleepSignal> = emptyList(),
+    val respirationPackets: List<SleepPacket> = emptyList(),
+    val efficiency: Int? = null,
+    val latencySeconds: Long? = null,
+    val inBedSeconds: Long? = null,
+    val leaveBedTime: Long? = null,
 )
 
 enum class ManualSampleKind { HEART_RATE, SPO2, STRESS, TEMPERATURE }

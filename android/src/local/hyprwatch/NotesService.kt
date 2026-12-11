@@ -48,9 +48,11 @@ class NotesService : Service() {
     private lateinit var phone: AndroidPhone
     private lateinit var healthFeature: HealthFeature
     private lateinit var features: Features
+    private lateinit var faceStore: WatchFaceStore
     private lateinit var watch: WatchConnection
     private lateinit var reconnect: WatchReconnect
     private lateinit var sync: NotesSync
+    private lateinit var watchSync: WatchSync
     private lateinit var lan: AgentLan
     private lateinit var token: String
     private var unlockRegistered = false
@@ -138,20 +140,39 @@ class NotesService : Service() {
             ingest = HealthIngest(health)
             health.onNewVersion = ingest::request
             val healthApi = HealthApi(health)
-            export = HealthConnectExport(health, HealthConnectWriter(this))
+            export = HealthConnectExport(health.exportSource, HealthConnectWriter(this))
             ingest.onIngested = { export.request() }
             ingest.request()
             // Resumes days an interrupted export left; does nothing while the export is off.
             export.request()
             phone = AndroidPhone(this)
             healthFeature = HealthFeature(health, { path, query -> healthApi.route("GET", path, query) }, ingest::status, export)
-            val list = appFeatures(healthFeature, WristNotificationListener.RouteSettings(this)) { NotesActivity.requestLocation(this) }
+            faceStore = WatchFaceStore(File(cacheDir, "watch-faces"), firmware = {
+                features.route("GET", "/api/device", JSONObject())?.optJSONObject("device")?.optString("firmware")
+            })
+            val list = appFeatures(healthFeature, WristNotificationListener.RouteSettings(this), faceStore) { NotesActivity.requestLocation(this) }
             features = Features(list, health, phone) { Log.i("HyprWatch", it) }
             val now = { System.currentTimeMillis() }
             reconnect = WatchReconnect(LinkStore(this), now, WatchReconnect.wakingSchedule(phone, reconnects, now, ::holdAwake), ::reconnectAttempt) { Log.i("HyprWatch", it) }
             watch = WatchConnection(this, features, reconnect)
             connects = Connects(reconnect) { n -> watch.connect(n, reconnect::wanted) }
             sync = NotesSync(notes, watch)
+            watchSync = WatchSync(
+                connect = {
+                    if (watch.status().getString("state") != "connected") explicitConnect().get(ATTEMPT_S, TimeUnit.SECONDS)
+                    val s = watch.status()
+                    if (s.getString("state") != "connected") throw IOException(s.optString("error").ifEmpty { "Could not connect to the watch. Keep it nearby and try again." })
+                },
+                notes = { sync.sync().get() },
+                capture = { healthFeature.sync() },
+                health = { healthFeature.capture.status() },
+                ingest = { h ->
+                    val ids = h.getJSONArray("file_ids")
+                    ingest.sync((0 until ids.length()).map { ids.getString(it) }.toSet()).get()
+                },
+                lastSuccessAt = notes.meta("last_full_sync_at")?.toLongOrNull() ?: 0,
+                saveSuccess = { notes.meta("last_full_sync_at", it.toString()) },
+            )
             lan = AgentLan(this) { method, path, body, raw ->
                 route(method, path, body, raw).also { if (method == "GET" && path == "/api/status") it.put("connection", "Wi-Fi (TLS)") }
             }
@@ -291,6 +312,7 @@ class NotesService : Service() {
         reconnects.shutdownNow()
         for (wake in synchronized(holds) { holds.toList() }) release(wake)
         if (::lan.isInitialized) lan.shutdown()
+        if (::watchSync.isInitialized) watchSync.shutdown()
         if (::sync.isInitialized) sync.shutdown()
         if (::watch.isInitialized) watch.shutdown()
         if (::features.isInitialized) features.close()
@@ -348,12 +370,13 @@ class NotesService : Service() {
             Http.respond(out, 204, null, ByteArray(0))
             return
         }
-        if ("GET" == method && ("/" == path || "/app.js" == path || "/style.css" == path || "/theme.js" == path || "/geist.woff2" == path)) {
+        if ("GET" == method && ("/" == path || "/app.js" == path || "/style.css" == path || "/theme.js" == path || "/geist.woff2" == path || "/favicon.svg" == path)) {
             val asset = if (path == "/") "index.html" else path.substring(1)
             val type = when {
                 path.endsWith(".js") -> "text/javascript"
                 path.endsWith(".css") -> "text/css"
                 path.endsWith(".woff2") -> "font/woff2"
+                path.endsWith(".svg") -> "image/svg+xml"
                 else -> "text/html"
             }
             assets.open(asset).use { a -> Http.respond(out, 200, type, a.readBytes()) }
@@ -364,6 +387,15 @@ class NotesService : Service() {
             Http.json(out, 401, "{\"error\":\"Connect with your local access token\"}")
             return
         }
+        if (method == "GET" && path.startsWith("/api/watch-faces/catalog/") && path.contains("/preview/")) {
+            var bytes: ByteArray? = null
+            val (code, error) = Http.outcome {
+                bytes = faceStore.image(path)
+                JSONObject()
+            }
+            if (code == 200) Http.respond(out, 200, "image/png", bytes!!) else Http.json(out, code, error.toString())
+            return
+        }
         Http.answer(head, input, out) { request, raw -> route(method, path, request, raw) }
     }
 
@@ -371,7 +403,7 @@ class NotesService : Service() {
     private fun route(method: String, path: String, input: JSONObject, raw: ByteArray): JSONObject {
         if (method == "GET" && path == "/api/status") {
             val silent = "true" == notes.meta("silent_notes_supported")
-            val status = JSONObject().put("watch", reconnect.status(watch.status())).put("sync", sync.status())
+            val status = JSONObject().put("watch", reconnect.status(watch.status())).put("sync", watchSync.status()).put("notes_sync", sync.status())
             features.status(status)
             return status
                 .put("notes_count", notes.list().length())
@@ -427,13 +459,13 @@ class NotesService : Service() {
                 return probeSilent(input.getString("note_id"))
             }
         }
-        if (method == "POST" && path == "/api/watch/sync") {
-            if ("true" != notes.meta("silent_notes_supported")) throw IllegalArgumentException("Silent reminder mode is not verified on this watch")
-            if ("connected" != watch.status().getString("state")) throw IllegalArgumentException("Connect the watch first")
-            sync.request()
-            return JSONObject().put("queued", true).put("message", "Sync queued. Watch updates are checked automatically.")
+        if (path == "/api/sync") {
+            if (method == "GET") return watchSync.status()
+            if (method == "POST") return watchSync.request()
         }
         if (method == "GET" && path == "/api/export") return JSONObject().put("version", 1).put("notes", notes.list())
+        if (method == "POST" && path == "/api/health/import") return health.importBatch(raw)
+        if (method == "DELETE" && path.substringBefore('?') == "/api/health/import") return health.deleteImport(Http.parseQuery(path.substringAfter('?', "")))
         lan.route(method, path, input)?.let { return it }
         return features.route(method, path, input, raw) ?: throw IllegalArgumentException("Unknown API operation")
     }

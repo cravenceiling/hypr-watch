@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 /** Reconciles one owned watch mutation per cycle; intent survives a lost acknowledgement. */
@@ -12,6 +13,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
 
     @Volatile
     private var requested = false
+    private var nextReadAt = 0L
 
     init {
         worker.scheduleWithFixedDelay({ run() }, 3, 15, TimeUnit.SECONDS)
@@ -21,6 +23,45 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         if (!requested) {
             requested = true
             worker.submit(Runnable { run() })
+        }
+    }
+
+    /** Drains the batch on the same worker as automatic cycles, verifying each mutation separately. */
+    fun sync(): Future<*> = worker.submit {
+        while (true) {
+            val wait = nextReadAt - System.nanoTime()
+            if (wait > 0) TimeUnit.NANOSECONDS.sleep(wait)
+            if ("connected" != watch.status().getString("state")) throw IOException("Watch disconnected during notes sync")
+            val finished = synchronized(notes) {
+                if (notes.meta("pending_probe") != null) {
+                    recoverProbe()
+                    false
+                } else if ("true" == notes.meta("silent_notes_supported")) {
+                    cycle()
+                } else {
+                    val all = notes.list()
+                    for (i in 0 until all.length()) {
+                        val n = all.getJSONObject(i)
+                        if (!n.isNull("watch_id") || n.getBoolean("watch_enabled") && !n.getBoolean("done")) {
+                            throw IOException("Silent reminder mode is not verified on this watch")
+                        }
+                    }
+                    true
+                }
+            }
+            if (finished) break
+        }
+        val all = notes.list()
+        for (i in 0 until all.length()) {
+            val n = all.getJSONObject(i)
+            if (n.isNull("watch_id") && (!n.getBoolean("watch_enabled") || n.getBoolean("done"))) continue
+            val reason = when (n.getString("watch_state")) {
+                "watch_full" -> "The watch is full. Remove a reminder, then sync again."
+                "needs_watch_title" -> "A note needs a short watch title before it can sync."
+                "watch_changed" -> "A reminder changed on the watch. Check the flagged note before syncing again."
+                else -> null
+            }
+            if (reason != null) throw IOException(reason)
         }
     }
 
@@ -37,6 +78,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         requested = false
         try {
             if ("connected" != watch.status().getString("state")) return
+            if (nextReadAt - System.nanoTime() > 0) return
             synchronized(notes) {
                 if (notes.meta("pending_probe") != null) {
                     recoverProbe()
@@ -53,7 +95,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         }
     }
 
-    private fun cycle() {
+    private fun cycle(): Boolean {
         val snapshot = watch.reminders()
         val items = snapshot.getJSONArray("items")
         notes.meta("last_watch_snapshot", snapshot.toString())
@@ -61,10 +103,11 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         if (pending != null) {
             recover(JSONObject(pending), items)
             report("reconciled", "Previous write checked against the watch")
-            return
+            return false
         }
         val all = notes.list()
         var active = 0
+        var checkingRemoval = false
         for (i in 0 until all.length()) {
             val n = all.getJSONObject(i)
             val nid = n.getString("id")
@@ -79,6 +122,8 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                     if (count < 1) {
                         notes.meta(missing, "1")
                         notes.setWatch(nid, n.getLong("watch_id"), fingerprint.toString(), "checking_watch_removal")
+                        checkingRemoval = true
+                        nextReadAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
                         continue
                     }
                     notes.save(nid, JSONObject().put("watch_enabled", false))
@@ -111,7 +156,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                 }
                 if (!wanted) {
                     mutate(JSONObject().put("kind", "delete").put("note_id", nid).put("id", present.getLong("id")).put("old", fingerprint), items)
-                    return
+                    return false
                 }
                 val title = n.getString("watch_title")
                 if (title.isEmpty()) {
@@ -123,7 +168,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                         JSONObject().put("kind", "edit").put("note_id", nid).put("id", present.getLong("id")).put("old", fingerprint).put("desired", desired(title)),
                         items,
                     )
-                    return
+                    return false
                 }
                 notes.setWatch(nid, present.getLong("id"), fingerprint.toString(), "synced")
             } else if (wanted) {
@@ -138,10 +183,11 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                     continue
                 }
                 mutate(JSONObject().put("kind", "create").put("note_id", nid).put("desired", desired(title)), items)
-                return
+                return false
             }
         }
         report("up_to_date", "$active active note${if (active == 1) "" else "s"} checked")
+        return !checkingRemoval
     }
 
     private fun desired(title: String): JSONObject {
@@ -194,6 +240,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         if (uncertain) throw IOException("Interrupted probe changed on the watch. Inspect or remove that test item before continuing.")
         val missing = p.optInt("missing_reads", 0) + 1
         if (missing < 2) {
+            nextReadAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
             p.put("missing_reads", missing)
             notes.meta("pending_probe", p.toString())
             report("checking_probe", "Confirming the interrupted test did not persist")
@@ -222,7 +269,14 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         }
         val after = watch.reminders()
         notes.meta("last_watch_snapshot", after.toString())
-        recover(intent, after.getJSONArray("items"))
+        val items = after.getJSONArray("items")
+        recover(intent, items)
+        val applied = when (intent.getString("kind")) {
+            "create" -> notes.get(intent.getString("note_id"))!!.let { n -> !n.isNull("watch_id") && matches(byId(items, n.getLong("watch_id")), intent.getJSONObject("desired")) }
+            "edit" -> matches(byId(items, intent.getLong("id")), intent.getJSONObject("desired"))
+            else -> byId(items, intent.getLong("id")) == null
+        }
+        if (!applied) throw IOException("The watch did not confirm a note change. Sync again to check it.")
         report("synced", "Watch write verified")
     }
 
@@ -256,6 +310,8 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
             if (unexpected != null) throw IOException("Watch changed the no-alert write; sync paused for inspection")
             val count = p.optInt("missing_reads", 0) + 1
             if (count < 2) {
+                // A lagging list after a lost ACK must not permit a second create in the same instant.
+                nextReadAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
                 p.put("missing_reads", count)
                 notes.meta("pending_write", p.toString())
                 return

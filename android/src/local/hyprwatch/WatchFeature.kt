@@ -2,7 +2,8 @@ package local.hyprwatch
 
 import org.json.JSONObject
 import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.TimeUnit
+import java.io.IOException
 
 /**
  * One watch capability: the watch commands it handles, its connect hooks, HTTP routes, status and
@@ -63,9 +64,10 @@ interface FeatureHost {
     /**
      * Runs [block], a route's operation that waits on the watch or the network, as this feature's only
      * one and one of at most two across all features, so the other HTTP threads stay free for ordinary
-     * requests. Throws [Http.Conflict] (409) at once when either limit is reached.
+     * requests. Throws [Http.Conflict] (409) at once when either limit is reached. Background work may
+     * supply [waitMs] to wait for both limits, failing with IOException when that deadline passes.
      */
-    fun <T> operation(block: () -> T): T
+    fun <T> operation(waitMs: Long = 0, block: () -> T): T
 
     /** Decrypted channel-5 activity data, on the reader thread. */
     fun onChunk(handler: (ByteArray) -> Unit)
@@ -336,19 +338,26 @@ class Features(
             routes.add(route)
         }
 
-        private val busy = AtomicBoolean(false)
+        private val busy = Semaphore(1)
 
-        override fun <T> operation(block: () -> T): T {
-            if (!busy.compareAndSet(false, true)) throw Http.Conflict(BUSY)
+        override fun <T> operation(waitMs: Long, block: () -> T): T {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+            if (!busy.tryAcquire(maxOf(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                if (waitMs == 0L) throw Http.Conflict(BUSY)
+                throw IOException("Timed out waiting for a watch operation slot; try again")
+            }
             try {
-                if (!slowOperations.tryAcquire()) throw Http.Conflict(BUSY)
+                if (!slowOperations.tryAcquire(maxOf(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                    if (waitMs == 0L) throw Http.Conflict(BUSY)
+                    throw IOException("Timed out waiting for a watch operation slot; try again")
+                }
                 try {
                     return block()
                 } finally {
                     slowOperations.release()
                 }
             } finally {
-                busy.set(false)
+                busy.release()
             }
         }
 
@@ -413,7 +422,7 @@ class Features(
         }
 
         /** /api/status keys NotesService writes itself. */
-        val CORE_STATUS = setOf("watch", "sync", "notes_count", "watch_title_limit", "silent_notes_supported", "silent_notes_status", "connection")
+        val CORE_STATUS = setOf("watch", "sync", "notes_sync", "notes_count", "watch_title_limit", "silent_notes_supported", "silent_notes_status", "connection")
     }
 }
 
@@ -424,7 +433,7 @@ class Features(
  * notifications, then the rest. NotesService installs this list and FeaturesTest installs it on the
  * host, so a name, command or route collision fails the tests.
  */
-fun appFeatures(health: HealthFeature, notifications: NotificationsFeature.ListenerSettings, requestLocation: () -> Boolean): List<WatchFeature> {
+fun appFeatures(health: HealthFeature, notifications: NotificationsFeature.ListenerSettings, faceStore: WatchFaceStore? = null, requestLocation: () -> Boolean): List<WatchFeature> {
     val uploads = DataUpload()
     return listOf(
         DeviceFeature(),
@@ -435,7 +444,7 @@ fun appFeatures(health: HealthFeature, notifications: NotificationsFeature.Liste
         NotificationsFeature(notifications, uploads = uploads),
         WeatherFeature(requestLocation),
         MusicFeature(),
-        WatchFacesFeature(uploads = uploads),
+        WatchFacesFeature(uploads = uploads, store = faceStore),
         AlarmsFeature(),
         ContactsFeature(),
         QuickRepliesFeature(),

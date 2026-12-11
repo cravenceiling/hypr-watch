@@ -42,6 +42,7 @@ object HealthConnectExportTest {
         clockSteps()
         restoreStartsOver()
         callFailures()
+        importedStayOut()
         if (failures > 0) {
             System.err.println("$failures of $checks Health Connect export checks failed")
             exitProcess(1)
@@ -228,6 +229,25 @@ object HealthConnectExportTest {
         eq(of(IllegalStateException("binder died")), "IOException" to "Health Connect failed; the next export tries again", "a failed call is retried later")
         eq(of(SecurityException("denied")), "IOException" to "Hypr Watch is not allowed to write this data to Health Connect", "a refused permission")
         eq(of(IllegalArgumentException("bad record")), "IllegalArgumentException" to "Health Connect rejected a record", "a record the framework cannot convert")
+    }
+
+    /** Imported rows never reach Health Connect, not even when every day is sent again. */
+    private fun importedStayOut() {
+        val s = SqlHealth()
+        val hc = FakeHealthConnect()
+        val export = HealthConnectExport(HealthTables(s.sql, watchOnly = true), hc) { (DAY3 + 86_400) * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        put(s.tables, id(DAY1, 0), HealthRows(minutes = listOf(minute(DAY1 + 3600, 30, null, null, null))), DAY3)
+        s.tables.importRows(
+            HealthRows(minutes = listOf(minute(DAY1 + 7200, 50, null, null, null), minute(DAY2 + 3600, 40, null, null, null)),
+                sleep = listOf(night(DAY3 - 8 * 3600, DAY3 - 3600, true)), workouts = listOf(workout(DAY2 + 7200, DAY2 + 9000, "outdoor_walking", 100)),
+                daily = listOf(daily(DAY2, 55))),
+            dryRun = false,
+        )
+        export.runNow(resend = true)
+        eq(hc.store.keys.filter { it.startsWith("steps:") }, listOf("steps:${DAY1 + 3600}"), "only the watch's steps are sent")
+        eq(hc.store.values.filter { it.second.start >= DAY1 + 7200 }.map { it.second.id }, emptyList<String>(), "no imported record is sent")
     }
 
     /** Health Connect's upsert: one record per client id, a write with a lower version ignored. */

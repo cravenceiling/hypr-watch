@@ -11,8 +11,8 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
   const now=new Date();return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
 }):Record<string,Handler> {
   const routes:Record<string,[string,string?]>={
-    watch_status:['status'],list_notes:['notes'],read_watch_reminders:['watch/reminders'],sync_watch_notes:['watch/sync','POST'],
-    device_status:['device'],find_phone_stop:['device/find-phone/stop','POST'],sync_watch_time:['device/time-sync','POST'],weather_get:['weather'],weather_refresh:['weather/refresh','POST'],music_status:['music'],get_sleep_schedule:['alarms/sleep-mode'],get_watch_settings:['watch-settings'],get_live_heart_rate:['heart-rate/live'],get_favourite_contacts:['contacts'],get_quick_replies:['quick-replies'],sync_health:['health/sync','POST'],get_health_profile:['health/profile'],get_notification_settings:['notifications'],
+    watch_status:['status'],list_notes:['notes'],read_watch_reminders:['watch/reminders'],sync_watch:['sync','POST'],
+    device_status:['device'],find_phone_stop:['device/find-phone/stop','POST'],sync_watch_time:['device/time-sync','POST'],weather_get:['weather'],weather_refresh:['weather/refresh','POST'],music_status:['music'],get_sleep_schedule:['alarms/sleep-mode'],get_watch_settings:['watch-settings'],get_live_heart_rate:['heart-rate/live'],get_favourite_contacts:['contacts'],get_quick_replies:['quick-replies'],get_health_profile:['health/profile'],get_notification_settings:['notifications'],
   };
   const tools:Record<string,Handler>={...createInsights(call,today)};
   for(const [name,[path,method='GET']] of Object.entries(routes)) tools[name]=()=>call(path,method,method==='GET'?undefined:{});
@@ -77,6 +77,14 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
     set_watch_settings:async(a:Record<string,unknown>)=>{v.watchSettings(a.settings);return call('watch-settings','PUT',a.settings);},
     start_live_heart_rate:async()=>call('heart-rate/live','POST',{on:true}),
     list_watch_faces:async(a:Record<string,unknown>)=>{const refresh=a.refresh??false;v.bool('refresh',refresh);return call(refresh?'watch-faces?refresh=true':'watch-faces');},
+    browse_watch_faces:async(a:Record<string,unknown>)=>{
+      const page=a.page??1,size=a.size??20;
+      if(typeof page!=='number' || !Number.isInteger(page) || page<1 || page>1000) throw new Error('page must be an integer from 1 to 1000.');
+      if(typeof size!=='number' || !Number.isInteger(size) || size<1 || size>40) throw new Error('size must be an integer from 1 to 40.');
+      return call(`watch-faces/catalog?page=${page}&size=${size}`);
+    },
+    get_catalog_watch_face:async(a:Record<string,unknown>)=>call('watch-faces/catalog/'+v.faceId(a.face_id)),
+    install_catalog_watch_face:async(a:Record<string,unknown>)=>call('watch-faces/catalog/'+v.faceId(a.face_id)+'/install','POST',{}),
     set_watch_face:async(a:Record<string,unknown>)=>call('watch-faces/'+v.faceId(a.face_id)+'/activate','POST',{}),
     delete_watch_face:async(a:Record<string,unknown>)=>call('watch-faces/'+v.faceId(a.face_id),'DELETE',{}),
     install_watch_face:async(a:Record<string,unknown>)=>{
@@ -117,6 +125,8 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
       return call('quick-replies','PUT',{replies:a.replies});
     },
     health_status:async()=>{const health=z.record(z.string(),z.unknown()).parse((await call('status')).health);return {...health,configured:(await call('health/profile')).configured};},
+    health_sleep_night:async(a:Record<string,unknown>)=>{v.date('date',a.date);return call('health/sleep/night?date='+a.date);},
+    health_sleep_scores:async(a:Record<string,unknown>)=>call('health/sleep/scores?'+v.dateRange(a.start_date,a.end_date)),
     health_series:async(a:Record<string,unknown>)=>{
       if(!['steps','heart_rate','spo2','stress'].includes(String(a.metric))) throw new Error('metric must be one of: steps, heart_rate, spo2, stress.');
       const bucket=a.bucket_minutes??15;if(typeof bucket!=='number' || ![1,5,15,60].includes(bucket)) throw new Error('bucket_minutes must be one of: 1, 5, 15, 60.');

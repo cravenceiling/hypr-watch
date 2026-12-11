@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#ccc8b1" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#2f2d26" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <title>Hypr Watch</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="/geist.woff2" as="font" type="font/woff2" crossorigin>
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
@@ -84,6 +85,19 @@
       </button>
     </header>
 
+    <!-- One shared control: showView moves it under the current view's header. -->
+    <section class="shared-sync" id="sync-control" data-state="idle" data-detail="quiet" aria-label="Watch sync">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div class="sync-text" role="status" aria-live="polite" aria-atomic="true">
+        <p class="sync-title" id="sync-title">Checking sync…</p>
+        <p class="sync-detail" id="sync-detail">Sync notes and health together</p>
+      </div>
+      <button type="button" id="sync-now" class="secondary small" disabled aria-describedby="sync-title sync-detail">
+        <svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>
+        <span>Sync</span>
+      </button>
+    </section>
+
     <div class="search">
       <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
       <input id="search" type="search" name="search" placeholder="Search notes…" aria-label="Search notes" autocomplete="off" spellcheck="false" enterkeyhint="search">
@@ -102,10 +116,6 @@
           <h2 class="watch-status" id="watch-status">Checking watch…</h2>
           <p class="watch-detail" id="watch-detail"></p>
         </div>
-        <button type="button" id="sync-watch" class="secondary" hidden>
-          <svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>
-          <span>Sync</span>
-        </button>
         <button type="button" id="connect-watch" class="secondary" hidden>Connect</button>
       </div>
       <div class="device-row" id="device-row" hidden>
@@ -177,18 +187,6 @@
       <h1 class="view-title" id="health-title">Health</h1>
     </header>
 
-    <section class="sync-card" id="health-sync" data-state="idle" aria-label="Health sync">
-      <span class="status-dot" aria-hidden="true"></span>
-      <div class="sync-text">
-        <p class="sync-title" id="health-sync-title">Checking sync…</p>
-        <p class="sync-detail" id="health-sync-detail"></p>
-      </div>
-      <button type="button" id="health-sync-now" class="secondary">
-        <svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>
-        <span>Sync now</span>
-      </button>
-    </section>
-
     <section class="live-card" id="live-hr" data-state="off" aria-labelledby="live-title">
       <span class="live-icon" aria-hidden="true"><svg class="icon"><use href="#i-heart"/></svg></span>
       <div class="live-text">
@@ -217,19 +215,18 @@
     <div class="empty health-empty" id="health-empty" hidden>
       <div class="empty-art" aria-hidden="true"><svg class="icon"><use href="#i-heart"/></svg></div>
       <h2>No health data yet</h2>
-      <p id="health-empty-text">Connect the watch on the Notes tab, then tap Sync now. Steps, heart rate and sleep show up here after the first sync.</p>
-      <button type="button" class="secondary" id="health-empty-go">Go to Notes</button>
+      <p id="health-empty-text">Tap Sync above to connect the watch and copy steps, heart rate and sleep.</p>
     </div>
 
     <div class="health-body" id="health-body" aria-busy="true">
       <section class="today" aria-labelledby="today-title">
         <h2 class="section-title" id="today-title">Today</h2>
         <div class="tiles" id="today-tiles">
-          <div class="tile tile-steps skeleton-tile"></div>
-          <div class="tile skeleton-tile"></div>
-          <div class="tile skeleton-tile"></div>
-          <div class="tile skeleton-tile"></div>
-          <div class="tile skeleton-tile"></div>
+          <div class="tile tile-steps skeleton-tile" aria-hidden="true"><span class="sk sk-label"></span><span class="sk sk-value sk-value-lg"></span><span class="sk sk-meter"></span><span class="sk sk-note"></span></div>
+          <div class="tile skeleton-tile" aria-hidden="true"><span class="sk sk-label"></span><span class="sk sk-value"></span><span class="sk sk-note"></span></div>
+          <div class="tile skeleton-tile" aria-hidden="true"><span class="sk sk-label"></span><span class="sk sk-value"></span><span class="sk sk-note"></span></div>
+          <div class="tile skeleton-tile" aria-hidden="true"><span class="sk sk-label"></span><span class="sk sk-value"></span><span class="sk sk-note"></span></div>
+          <div class="tile skeleton-tile" aria-hidden="true"><span class="sk sk-label"></span><span class="sk sk-value"></span><span class="sk sk-note"></span></div>
         </div>
       </section>
 
@@ -257,23 +254,32 @@
 
         <section class="card chart-card" aria-labelledby="hr-title">
           <div class="card-head">
-            <h3 class="card-title" id="hr-title">Heart rate</h3>
+            <h3 class="card-title" id="hr-title">Resting heart rate</h3>
             <p class="card-sub" id="hr-sub"></p>
           </div>
-          <div class="chart" id="hr-chart"></div>
+          <div class="mini-stats" id="hr-today"></div>
+          <div class="chart metric-heart" id="hr-chart"></div>
+          <p class="card-sub" id="hr-day-sub"></p>
+          <div class="chart metric-heart" id="hr-day-chart"></div>
         </section>
 
-        <section class="card chart-card" aria-labelledby="sleep-title">
-          <div class="card-head">
-            <h3 class="card-title" id="sleep-title">Sleep</h3>
-            <p class="card-sub" id="sleep-sub"></p>
-          </div>
+        <section class="card chart-card sleep-card" aria-labelledby="sleep-title">
+          <button type="button" class="sleep-card-open" id="open-sleep">
+            <span><span class="card-title" id="sleep-title">Sleep score</span><span class="card-sub" id="sleep-sub"></span></span>
+            <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </button>
           <ul class="legend" id="sleep-legend"></ul>
-          <div class="chart" id="sleep-chart"></div>
+          <div class="chart metric-sleep" id="sleep-chart"></div>
           <details class="table-view">
             <summary>Show as table</summary>
             <div class="table-wrap" id="sleep-table"></div>
           </details>
+        </section>
+
+        <section class="card" aria-labelledby="stress-title">
+          <div class="card-head"><h3 class="card-title" id="stress-title">Stress today</h3><p class="card-sub" id="stress-sub"></p></div>
+          <div class="stress-distribution" id="stress-distribution"></div>
+          <ul class="stress-bands" id="stress-bands"></ul>
         </section>
 
         <section class="card" aria-labelledby="workouts-title">
@@ -285,6 +291,64 @@
         </section>
       </div>
     </div>
+  </main>
+
+  <main class="view sleep-view" id="sleep-view" aria-labelledby="sleep-detail-title" hidden>
+    <header class="view-head sleep-view-head">
+      <button type="button" class="icon-button" id="sleep-back" aria-label="Back to Health"><svg class="icon back-icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <h1 class="view-title" id="sleep-detail-title" tabindex="-1">Sleep</h1>
+    </header>
+    <div class="sleep-day-picker">
+      <button type="button" class="icon-button" id="sleep-prev" aria-label="Previous night"><svg class="icon back-icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+      <span class="sleep-date-field">
+        <span class="sleep-date-text" id="sleep-date-text" aria-hidden="true"></span>
+        <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+        <label class="sr-only" for="sleep-date">Night ending</label><input type="date" id="sleep-date">
+      </span>
+      <button type="button" class="icon-button" id="sleep-next" aria-label="Next night"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+    </div>
+    <div class="sleep-skeleton" id="sleep-skeleton" aria-hidden="true" hidden>
+      <div class="sleep-hero">
+        <span class="sk sk-eyebrow"></span><span class="sk sk-score"></span><span class="sk sk-band"></span><span class="sk sk-out"></span>
+        <div class="mini-stats sleep-times">
+          <span class="sk-stat"><span class="sk sk-stat-label"></span><span class="sk sk-stat-value"></span></span>
+          <span class="sk-stat"><span class="sk sk-stat-label"></span><span class="sk sk-stat-value"></span></span>
+          <span class="sk-stat"><span class="sk sk-stat-label"></span><span class="sk sk-stat-value"></span></span>
+        </div>
+      </div>
+      <div class="card"><span class="sk sk-card-title"></span><span class="sk sk-card-sub"></span><span class="sk sk-chart"></span><span class="sk sk-row"></span><span class="sk sk-row"></span><span class="sk sk-row"></span><span class="sk sk-row"></span></div>
+    </div>
+    <p id="sleep-detail-status" class="section-note" role="status"></p>
+    <button type="button" class="secondary" id="sleep-detail-retry" hidden>Try again</button>
+    <div id="sleep-detail-body" hidden>
+      <section class="sleep-hero" aria-label="Sleep score">
+        <p class="sleep-eyebrow">SLEEP SCORE</p><p class="sleep-score" id="sleep-score"></p><p class="sleep-band" id="sleep-band"></p>
+        <p class="card-sub" id="sleep-score-note"></p>
+        <div class="mini-stats sleep-times" id="sleep-night-times"></div>
+      </section>
+      <div class="sleep-detail-grid">
+        <section class="card" aria-labelledby="hypnogram-title">
+          <div class="card-head"><h2 class="card-title" id="hypnogram-title">Your night</h2><p class="card-sub" id="hypnogram-sub"></p></div>
+          <div class="chart hypnogram" id="hypnogram"></div><p class="hypnogram-selection" id="hypnogram-selection">Tap a segment for its time and duration.</p>
+          <div class="sleep-stage-totals" id="sleep-stage-totals"></div>
+          <p class="hint">Guide ranges follow the score's stage bands. Each night varies.</p>
+          <details class="table-view"><summary>Stage timeline as table</summary><div class="table-wrap" id="sleep-segments-table"></div></details>
+        </section>
+        <section class="card" aria-labelledby="sleep-factors-title">
+          <div class="card-head"><h2 class="card-title" id="sleep-factors-title">How your score adds up</h2><p class="card-sub" id="sleep-duration-factor"></p></div>
+          <ul class="sleep-factors" id="sleep-factors"></ul><p class="hint" id="sleep-factor-note"></p>
+        </section>
+        <section class="card" aria-labelledby="sleep-heart-title">
+          <div class="card-head"><h2 class="card-title" id="sleep-heart-title">Heart rate during sleep</h2><p class="card-sub" id="sleep-heart-sub"></p></div>
+          <div class="chart metric-heart" id="sleep-heart-chart"></div><div class="mini-stats" id="sleep-breathing"></div>
+        </section>
+        <section class="card" aria-labelledby="naps-title"><div class="card-head"><h2 class="card-title" id="naps-title">Naps</h2></div><div id="sleep-naps"></div></section>
+      </div>
+    </div>
+    <section class="card sleep-trend-card" aria-labelledby="sleep-trend-title">
+      <div class="sleep-trend-head"><h2 class="card-title" id="sleep-trend-title">Score history</h2><div class="segmented" id="sleep-trend-range" role="group" aria-label="Sleep score range"><button type="button" data-days="7" aria-pressed="true">7 days</button><button type="button" data-days="30" aria-pressed="false">30 days</button></div></div>
+      <p class="card-sub" id="sleep-trend-sub"></p><div class="chart metric-sleep" id="sleep-detail-trend"></div>
+    </section>
   </main>
 
   <main class="view" id="settings-view" aria-labelledby="settings-title" hidden>
@@ -524,14 +588,14 @@
         </summary>
         <div class="fold-body">
           <div class="list-head">
-            <p class="list-count" id="faces-count"></p>
+            <div><h3 class="faces-section-title">On your watch</h3><p class="list-count" id="faces-count"></p></div>
             <button type="button" id="faces-refresh" class="ghost small">
               <svg class="icon" aria-hidden="true"><use href="#i-sync"/></svg>
               <span>Refresh</span>
             </button>
           </div>
           <p class="section-note" id="faces-note" hidden></p>
-          <ul class="row-list" id="face-list"></ul>
+          <ul class="face-grid" id="face-list"></ul>
           <p class="save-status" id="faces-status" role="status"></p>
 
           <div class="sub-block face-install" id="face-install">
@@ -560,6 +624,13 @@
 
             <p class="install-result" id="face-result" role="status"></p>
           </div>
+          <section class="face-catalog" aria-labelledby="face-catalog-title">
+            <h3 class="faces-section-title" id="face-catalog-title">Discover a new face</h3>
+            <p class="hint">Xiaomi catalog for Redmi Watch 5 Active. Downloads need no account.</p>
+            <p class="section-note" id="catalog-note" role="status"></p>
+            <ul class="face-grid" id="catalog-list"></ul>
+            <button type="button" class="secondary block" id="catalog-more">Browse catalog</button>
+          </section>
         </div>
       </details>
 
@@ -928,6 +999,19 @@
     </form>
   </section>
 </div>
+
+<dialog class="sheet face-detail-sheet" id="face-detail" aria-labelledby="face-detail-title">
+  <div class="sheet-head">
+    <button type="button" class="icon-button" id="face-detail-close" aria-label="Close watch face"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    <h2 id="face-detail-title">Watch face</h2>
+  </div>
+  <div class="sheet-body">
+    <div class="face-detail-previews" id="face-detail-previews"></div>
+    <p class="hint" id="face-detail-description"></p>
+    <p class="save-status" id="face-detail-status" role="status"></p>
+  </div>
+  <div class="sheet-foot"><button type="button" class="primary block" id="face-detail-install">Install on watch</button></div>
+</dialog>
 
 <dialog class="sheet" id="alarm-sheet" aria-labelledby="alarm-sheet-title">
   <form id="alarm-form" novalidate>

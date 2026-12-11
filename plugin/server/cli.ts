@@ -129,7 +129,7 @@ export async function main(args=process.argv.slice(2)):Promise<void> {
     print({...result,pairing:paired?{phone_name:paired.phone_name,host:paired.host,port:paired.port,last_success_at:paired.last_success_at??null}:null});return;
   }
   if(command==='export' && !usbAvailable()) throw new Error('Export requires USB. Connect the phone with debugging authorized, then run hypr-watch usb.');
-  const simple:Record<string,[string,string]>={notes:['notes','GET'],export:['export','GET'],connect:['watch/connect','POST'],disconnect:['watch/disconnect','POST'],reminders:['watch/reminders','GET'],sync:['watch/sync','POST']};
+  const simple:Record<string,[string,string]>={notes:['notes','GET'],export:['export','GET'],connect:['watch/connect','POST'],disconnect:['watch/disconnect','POST'],reminders:['watch/reminders','GET'],sync:['sync','POST']};
   if(Object.hasOwn(simple,command)) {const [path,method]=simple[command];print(await (command==='export'?usbCall:call)(path,method,method==='POST'?{}:undefined));return;}
   if(!['create','update','delete'].includes(command)) throw new Error(usage);
   if(command!=='create' && !values.id) throw new Error('--id is required');

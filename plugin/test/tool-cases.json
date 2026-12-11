@@ -1583,44 +1583,84 @@
     }
   },
   {
-    "tool": "sync_health",
+    "tool": "sync_watch",
     "arguments": {},
     "today": "2026-10-29",
     "calls": [
       {
-        "path": "health/sync",
+        "path": "sync",
         "method": "POST",
         "data": {},
         "result": {
           "started": true,
-          "health": {
-            "state": "listing",
-            "fetched": 0
+          "sync": {
+            "state": "connecting",
+            "running": true,
+            "message": "Connecting to watch",
+            "started_at": 1000,
+            "finished_at": 0,
+            "last_success_at": 0,
+            "completed": 0,
+            "total": 0,
+            "error": null
           }
         }
       }
     ],
     "result": {
       "started": true,
-      "health": {
-        "state": "listing",
-        "fetched": 0
+      "sync": {
+        "state": "connecting",
+        "running": true,
+        "message": "Connecting to watch",
+        "started_at": 1000,
+        "finished_at": 0,
+        "last_success_at": 0,
+        "completed": 0,
+        "total": 0,
+        "error": null
       }
     }
   },
   {
-    "tool": "sync_health",
+    "tool": "sync_watch",
     "arguments": {},
     "today": "2026-10-29",
     "calls": [
       {
-        "path": "health/sync",
+        "path": "sync",
         "method": "POST",
         "data": {},
-        "error": "Connect the watch first"
+        "result": {
+          "started": false,
+          "sync": {
+            "state": "health",
+            "running": true,
+            "message": "Fetching health files: 3 of 8",
+            "started_at": 1000,
+            "finished_at": 0,
+            "last_success_at": 0,
+            "completed": 2,
+            "total": 8,
+            "error": null
+          }
+        }
       }
     ],
-    "error": "Connect the watch first"
+    "result": {
+      "started": false,
+      "sync": {
+        "state": "health",
+        "running": true,
+        "message": "Fetching health files: 3 of 8",
+        "started_at": 1000,
+        "finished_at": 0,
+        "last_success_at": 0,
+        "completed": 2,
+        "total": 8,
+        "error": null
+      }
+    }
   },
   {
     "tool": "health_period_summary",

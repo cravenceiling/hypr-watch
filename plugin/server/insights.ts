@@ -42,7 +42,7 @@ export function clockStats(minutes: number[]) {
   return { avg: clock(centre), std_dev_minutes: integerRound(Math.sqrt(sum(offsets.map(o => o*o))/offsets.length)), earliest: clock(centre+Math.min(...offsets)), latest: clock(centre+Math.max(...offsets)) };
 }
 const sessionSchema = z.object({
-  finished:z.boolean().optional(), bed_time:z.number(), wakeup_time:z.number(), tz_offset:z.number(),
+  nap:z.boolean().optional(), finished:z.boolean().optional(), bed_time:z.number(), wakeup_time:z.number(), tz_offset:z.number(),
   total_minutes:z.number().nullable().optional(), deep_minutes:z.number().nullable().optional(),
   light_minutes:z.number().nullable().optional(), rem_minutes:z.number().nullable().optional(), awake_minutes:z.number().nullable().optional(),
 });
@@ -52,6 +52,7 @@ type Day = {date:number; values:Record<string,number|null>};
 function nights(raw: unknown): {nights:Night[]; unfinished:number; extra:number} {
   const byDate = new Map<number,Night>(); let unfinished=0, extra=0;
   for (const s of z.array(sessionSchema).parse(raw)) {
+    if (s.nap) continue;
     if (!s.finished) { unfinished++; continue; }
     const bed = new Date((s.bed_time+s.tz_offset)*1000), wake = new Date((s.wakeup_time+s.tz_offset)*1000);
     const night = {date:Math.floor((s.wakeup_time+s.tz_offset)/86400), bed:bed.getUTCHours()*60+bed.getUTCMinutes(), wake:wake.getUTCHours()*60+wake.getUTCMinutes(), minutes:s.total_minutes ?? Math.floor((s.wakeup_time-s.bed_time)/60), stages:[s.deep_minutes??null,s.light_minutes??null,s.rem_minutes??null,s.awake_minutes??null]};

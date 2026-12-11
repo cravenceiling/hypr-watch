@@ -24,16 +24,20 @@ TLS-only listener with per-computer tokens; see
 | POST | `/watch/connect` | Connect the Android bridge |
 | POST | `/watch/disconnect` | Release the Bluetooth connection |
 | GET | `/watch/reminders` | Read existing watch items and capacity |
-| POST | `/watch/sync` | Queue a verified silent sync cycle |
-| POST | `/health/sync` | Start a health file fetch |
+| POST | `/sync` | Start or join a notes and health sync |
+| GET | `/sync` | Read sync progress and the last result |
 | GET | `/health/files` | List stored raw files and their versions |
 | GET | `/health/files/{id}[/{crc32}]` | Read one raw file version |
 | GET | `/health/days` | Daily summaries |
 | GET | `/health/series` | One metric in time buckets |
 | GET | `/health/sleep` | Sleep sessions |
+| GET | `/health/sleep/night` | Sleep detail by local wakeup date |
+| GET | `/health/sleep/scores` | Sleep score history |
 | GET | `/health/samples` | Manual spot measurements |
 | GET | `/health/workouts` | Workouts |
 | GET | `/health/parse-report` | Ingest result per file id |
+| POST | `/health/import` | Add health history from another app |
+| DELETE | `/health/import` | Remove imported history in a date range |
 | GET | `/health/profile` | Read the health profile |
 | PUT | `/health/profile` | Save the profile and send it to the watch |
 | GET | `/health/connect` | Health Connect export status |
@@ -69,16 +73,57 @@ features run one at a time each and two at once in all; retry when it
 finishes); 411 means a chunked body (send Content-Length); 413 means a body
 over 100,000 bytes; 503 means an unavailable/interrupted operation. Errors are
 `{"error": "..."}`.
-A queued sync response is not a completion acknowledgement. Inspect `/status`
-and each note's `watch_state`; normal successful state is `synced`.
+A started sync response is not a completion acknowledgement. Poll `/sync`
+until `state` is `done` or `failed`. Inspect each note's `watch_state` for
+note-specific attention; normal successful state is `synced`.
 `watch_full`, `needs_watch_title` and `watch_changed` require user attention.
 `watch_changed` prevents overwriting a reminder whose recorded identity changed.
 
 ## Status and connection
 
-`/status` returns `watch`, `sync`, `health`, `notes_count`,
+`/status` returns `watch`, `sync`, `notes_sync`, `health`, `notes_count`,
 `watch_title_limit` (20), `silent_notes_supported`, `silent_notes_status` and
 `connection`.
+
+`POST /sync` returns `{started, sync}` immediately. `started` is false when
+joining an active run. It connects the watch if needed, starts or joins a
+health capture, checks all notes on the note worker, and waits for health
+processing. A note failure still lets the health capture and processing finish.
+No-alert mode must be verified to sync notes with watch entries; health can
+sync without that capability when no note needs the watch. Connecting here
+claims the watch as `/watch/connect` does; it does not pause Mi Fitness.
+
+`GET /sync` returns the same `sync` object as `/status`, without waiting on
+note reads or Bluetooth. Poll it once a second while `running` is true.
+`sync` is `{state, running, message, started_at, finished_at, last_success_at,
+completed, total, error, skipped}`. States are `idle`, `connecting`, `notes`, `health`,
+`processing`, `done`, and `failed`. `running` is true only in the four active
+phases. `message` names the phase, including file counts while fetching.
+`completed` counts each fetched, failed or skipped file once, after its transfer
+ends; `total` includes files left on the watch as oversized and can grow as
+lists arrive. `completed` never exceeds `total`. Times are epoch milliseconds, 0 when never.
+`error` is null except after failure, when it explains the reason. Deferred
+files and note attention states fail the combined run rather than report a
+complete sync. A retry starts a new run and clears the error. The last full
+success time survives service restarts; phases and errors last for this
+service instance. `done` means health rows are ready to read, and does not
+wait for the optional Health Connect export.
+User syncs fetch all listed health files, including files beyond the automatic
+capture's 2,000-file limit. Files larger than 4 MB are drained without storing
+or acknowledging them, so the watch keeps them. Their arriving ids, observed
+sizes and times persist in health.db settings; later syncs do not request them.
+`skipped` contains one warning, for example "1 health file on the watch is too
+large to fetch and was left there". This warning does not fail the run.
+Three consecutive file timeouts fail the run with "Watch stopped sending
+health files; synced N of M". Processing retries pending raw files, but only current
+failures for file ids saved by this capture fail the run. Files arriving from a
+later automatic capture do not affect its result.
+
+`notes_sync` keeps the automatic note cycle's diagnostic report
+`{state, message?, at?}`. Automatic note checks after edits and every 15
+seconds, and automatic health captures on connect and screen unlock, keep
+running separately. Their detailed status does not overwrite the result of
+the last user-requested full sync.
 
 `watch.state` is `disconnected`, `connecting`, `connected` or `error`. It reads
 `connecting` while the watch restarts its session on an open link, until it
@@ -122,10 +167,12 @@ prefix on `auth_key` is accepted.
 `health` fields: `state` (`idle`, `listing`, `fetching`, `acking`: stored
 files' acks wait for room in the send window, or `waiting`: the next file
 request does), `message`, `total`,
-`fetched`, `new_versions`, `failed`, `already_stored`, `deferred`,
+`fetched`, `new_versions`, `failed`, `errors` (errors in this capture),
+`completed`, `already_stored`, `deferred`, `skipped` (one warning counting oversized files left on the watch),
 `last_started_at`, `last_success_at`, `last_error`, `last_error_at`,
 `current` (file id, only while fetching), `files_stored` (distinct ids) and
-`ingest` `{pending, last_error, last_error_at}`. `pending` counts file ids
+`ingest` `{running, pending, last_error, last_error_at}`. `running` is true
+during a processing pass. `pending` counts file ids
 with a version not yet ingested, including ids a storage error left for the
 next pass. Times are epoch milliseconds, 0 when never; ingest error times are
 epoch seconds or `null`. `health_connect` is the export's status, as below.
@@ -140,12 +187,11 @@ Rows are oldest first. Unknown or repeated query parameters are rejected.
 
 | Method | Path | Params | Response |
 |---|---|---|---|
-| POST | `/health/sync` | none | `{started, health}`; `health` as in `/status`; `started` is false while a fetch runs. 400 `Connect the watch first` |
 | GET | `/health/files` | none | `{files: [{id, versions: [{crc32, size, first_seen, last_seen, complete}]}]}` |
 | GET | `/health/files/{id}[/{crc32}]` | 14 hex digits; 8 to 12 | `{id, crc32, size, first_seen, last_seen, complete, raw_base64}`; newest version without `crc32` |
 | GET | `/health/days` | `from`, `to` | `{days: [{date, steps, active_calories, calories, distance_m, resting_hr, avg_hr, min_hr, max_hr, avg_spo2, min_spo2, avg_stress, max_stress, standing_hours, sleep_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes}]}` |
 | GET | `/health/series` | `metric` (`steps`, `heart_rate`, `spo2`, `stress`), `from`, `to`, `bucket` (1, 5, 15 or 60 minutes; default 15) | `{metric, bucket, points: [{t, value}]}` |
-| GET | `/health/sleep` | `from`, `to` | `{sessions: [{bed_time, wakeup_time, tz_offset, finished, total_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes, quality, stages: [{start, kind, minutes}]}]}` |
+| GET | `/health/sleep` | `from`, `to` | `{sessions: [{bed_time, wakeup_time, tz_offset, finished, total_minutes, deep_minutes, light_minutes, rem_minutes, awake_minutes, breathing_quality, nap, wake_count, efficiency, latency_seconds, in_bed_seconds, into_bed_time, leave_bed_time, stages: [{start, kind, minutes}]}]}` |
 | GET | `/health/samples` | `from`, `to` | `{samples: [{t, kind, value}]}` |
 | GET | `/health/workouts` | `from`, `to` | `{workouts: [{start, end, tz_offset, sport, active_seconds, calories, avg_hr, max_hr, min_hr, steps, distance_m}]}` |
 | GET | `/health/parse-report` | none | `{parser_version, files: [{id, crc32, type, subtype, detail, version, status, reason, parser_version}]}` |
@@ -170,7 +216,107 @@ A version's `crc32` is its key: the file's CRC-32 as 8 hex digits, or, for a
 version whose bytes differ from an earlier one with the same CRC-32 (damaged
 files can share one), that CRC-32 plus n * 2^32, so 9 or more digits.
 
-### Health Connect export
+`GET /health/sleep/night?date=YYYY-MM-DD` returns `{date, night, naps}`.
+`night` is null without a night session, even when naps exist. A night contains
+`bed_time`, `wakeup_time`, `tz_offset`, `finished`, `total_minutes`, `wake_count`,
+`stage_totals` and `stage_percentages` keyed by deep/light/rem/awake, ordered
+`stages: [{start, end, kind, minutes}]`, the original `sessions`, and `signals`.
+Stage percentages use the sum of measured stage totals, including awake time.
+Gaps between sessions stay empty in the hypnogram. Signals has heart_rate,
+spo2, hrv and snore objects with `points: [{t,value}]`, `min`, `avg`, `max`.
+Empty series have no points and null statistics. HR and SpO2 use minute readings
+within the sleep intervals when the sleep file has no series of that kind.
+Naps have the same shape as `/health/sleep` sessions and `nap: true`.
+The `/health/sleep` range response omits signal series; use `/health/sleep/night`
+for signals for one night.
+
+`score` is null for unfinished nights or when no non-nap session lasts at least
+180 minutes. Otherwise it contains `total`, `band` (Poor/Fair/Good/Excellent),
+`table_version: 1`, `sleep_minutes` for the sessions used in the score, `duration_multiplier`, and `factors: [{key, points, value,
+assumed, contribution}]`. Keys are deep, light, rem, bedtime, wake_count,
+last_stage, regularity and awake. Points sum before the duration multiplier;
+contribution is points times that multiplier. The final sum truncates toward
+zero. `assumed` flags stage fallback ratios, inferred wake counts, and missing
+previous-night regularity. The previous wakeup date is fetched even when it
+falls before the requested history range. See CONTEXT.md for scoring choices.
+
+`GET /health/sleep/scores?from=YYYY-MM-DD&to=YYYY-MM-DD` returns
+`{nights: [{date, score, total_minutes, deep_minutes, light_minutes, rem_minutes,
+awake_minutes}]}` in date order. Dates without sessions are omitted; a date
+with naps only has null score and totals. Both new routes are available to
+paired Wi-Fi agents. They use the existing date validation and session caps.
+
+Daily objects at `/health/days` also contain `stress_bands: [relaxed, mild,
+moderate, high]`, counts of minute readings in 0–25, 26–50, 51–80 and 81–100.
+Zero is a reading; missing readings do not contribute to this distribution. All four
+counts are zero when no qualifying minute readings exist. `breathing_quality`
+is the watch's breathing-quality value, never the phone-computed sleep score.
+
+## Health import
+
+`POST /health/import` adds health history recorded elsewhere, such as another
+app's export, so it shows next to the watch's own data. A converter turns that
+export into batches of this JSON (at most 8 MiB and 200,000 rows each):
+
+```json
+{
+  "format": "hypr-watch-health-import/1",
+  "dry_run": false,
+  "minutes": [{"t": 1767225600, "tz_offset": 3600, "steps": 12, "active_calories": 1, "distance_m": 9, "heart_rate": 72, "spo2": 97, "stress": 30}],
+  "daily": [{"date": "2026-01-01", "tz_offset": 3600, "steps": 8000, "active_calories": 300, "calories": 300, "resting_hr": 55, "avg_hr": 70, "min_hr": 50, "max_hr": 130, "avg_spo2": 97, "min_spo2": 93, "avg_stress": 25, "max_stress": 60, "standing_hours": 12}],
+  "sleep": [{"bed_time": 1767222000, "wakeup_time": 1767250800, "tz_offset": 3600, "finished": true, "nap": false, "total_minutes": 470, "deep_minutes": 90, "light_minutes": 280, "rem_minutes": 100, "awake_minutes": 10, "wake_count": 2, "breathing_quality": 90, "stages": [{"start": 1767222000, "kind": "light", "minutes": 40}]}],
+  "samples": [{"t": 1767240000, "tz_offset": 3600, "kind": "spo2", "value": 98}],
+  "workouts": [{"start": 1767250000, "end": 1767251800, "tz_offset": 3600, "sport": "outdoor_walking", "active_seconds": 1800, "calories": 120, "avg_hr": 110, "max_hr": 130, "min_hr": 90, "steps": 3000, "distance_m": 2400}]
+}
+```
+
+Items have the shapes the read routes return, plus `tz_offset` everywhere, so
+the app can place each row on its local day. Every list is optional. Only `t`,
+`date`, `bed_time`, `wakeup_time`, `start`, `end`, `tz_offset`, `sport`, and a
+sample's `kind` and `value` are required; other fields may be left out or
+`null`. A minute's `t` is the start of a minute and it needs at least one
+value. Sleep also takes `efficiency`, `latency_seconds`, `in_bed_seconds`,
+`into_bed_time` and `leave_bed_time`; `finished` defaults to true and `nap` to
+false; stages must lie within the session. Sample `kind` is `heart_rate`,
+`spo2` or `stress`. Unknown fields, out-of-range values and repeated keys (the
+same minute, date, bed time, sample time and kind, or workout start) reject
+the whole batch with 400 naming the item.
+
+The import is additive and never changes the watch's rows. Imported rows are
+kept apart from the watch's, so re-processing raw files (after an app update,
+for example) never removes them. Wherever watch data covers an imported row,
+reads hide the imported one, including watch data that arrives later:
+
+- minutes and the daily summary of a day the watch has any minutes for (the
+  daily summary also of a day with a watch summary), so a day never sums both;
+- a night that shares a bed time with a watch night or overlaps it by more
+  than half the shorter one;
+- a workout that starts with or overlaps a watch workout;
+- a sample in the same minute as a watch sample of its kind.
+
+The import skips rows these rules would hide, except minutes, which it stores
+anyway so a day the watch recorded only in part can be recovered; it counts
+them as `hidden_watch`. Sending the same batch again changes nothing. An
+imported row whose values differ from the batch is rewritten.
+
+`dry_run: true` runs the same checks without writing. The response is
+`{dry_run, tables: {minutes, daily, sleep, samples, workouts}}`, each
+`{received, inserted, updated, unchanged, skipped_watch, hidden_watch, dates,
+skipped_dates, hidden_dates}`. `dates` is `{from, to}` of the rows written (or
+that would be), `skipped_dates` of those skipped, `hidden_dates` of stored
+rows that reads hide, each `null` when empty. Imported nights get a sleep
+score and hypnogram like the watch's. The Health Connect export never sends
+imported rows, since the app they came from may have written them there
+already. Only one large request (an import or a watch face upload) is read
+at a time; another answers 409.
+
+`DELETE /health/import?from=YYYY-MM-DD&to=YYYY-MM-DD` undoes imports: it
+deletes every imported row dated in that range (at most 400 days; a night by
+its wakeup day) and never a watch row. `dry_run=true` only counts. It returns
+`{dry_run, from, to, deleted: {minutes, daily, sleep, samples, workouts}}`.
+Both import routes answer on the phone's loopback only, never over Wi-Fi.
+
+## Health Connect export
 
 Android 14 and later only. `GET /health/connect` and `health.health_connect`
 in `/status` return `{enabled, unavailable, state, allowed, not_allowed,
@@ -224,6 +370,45 @@ forwarded lately. `/status` `data_upload` shows the last upload.
 
 ## Watch faces and uploads
 
+`GET /watch-faces` returns `{connected, supported, list_state, read_at,
+active_id, faces}`. Each face is `{id, name, active, can_delete}`. Use
+`?refresh=true` to read the watch again. `POST /watch-faces/{id}/activate`
+and `DELETE /watch-faces/{id}` retain their verified write/read-back behavior.
+Built-in faces and the active face cannot be deleted.
+
+The catalog uses Xiaomi's anonymous legacy US store and model
+`lchz.watch.n65agl`. These downloads need no account. The legacy API has no
+price field, so this is not a claim of full coverage of the current free store.
+Requests include the connected watch's firmware version when it has been read.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/watch-faces/catalog?page=1&size=20` | `{model, page, size, has_more, faces}`. One-based page 1 to 1000, size 1 to 40. `has_more` means this page was full. |
+| GET | `/watch-faces/catalog/{id}` | `{id, name, introduction, size, previews}`. `previews` are local authenticated image paths. |
+| GET | `/watch-faces/catalog/{id}/preview/{index}` | PNG bytes. Zero-based index, not a remote URL. Loopback only, with the same bearer token, Host and Origin checks as the API. |
+| POST | `/watch-faces/catalog/{id}/install` | `{started: true, install}` immediately. Poll `/status` for download, upload and watch verification progress. |
+
+Catalog entries have the same shape as detail. Metadata is cached for six
+hours, previews for seven days under Android's cache directory. Offline reads
+may use metadata up to seven days old. Downloads always refresh signed URLs,
+check the exact size and MD5, and parse the v2 header and matching face ID
+before the existing upload flow starts. Binaries stay in memory until the upload ends.
+Preview URLs come from the requested catalog entry and only the known Xiaomi
+preview CDN is accepted; redirects and caller-supplied URLs are refused.
+The page contacts Xiaomi only while Watch faces is open. Missing catalog
+IDs are cached for 24 hours and missing previews for the page session.
+An installed ID can use that same preview route; an unmatched ID shows its
+name as a placeholder. The existing binary parser exposes preview dimensions,
+not an extracted bitmap.
+
+Store jobs add `downloading` and `verifying` to `watch_faces.install.state`.
+During download the object has `{job_id, id, name, state, percent, started_at, error}`;
+on failure it also has `finished_at`. Once upload starts it has the full
+install shape below, keeping the same `job_id` and `started_at`. Background
+installs wait up to two minutes for a watch operation slot. Concurrent installs, switches and deletes answer 409.
+MCP tools are `browse_watch_faces`, `get_catalog_watch_face`, and
+`install_catalog_watch_face`; the existing file install tool remains available.
+
 `POST /watch-faces/upload` installs a v2 face file: `{"data": "<base64 of the
 .bin>"}` (a `data:...;base64,` URL also works). This route alone accepts a body
 up to 8 MiB, one such request at a time: a second answers 409 `Another large
@@ -241,7 +426,7 @@ and `DELETE /watch-faces/{id}` answer 409 `A watch face is being installed;
 try again when it finishes`.
 
 `install` (also `/status` `watch_faces.install`, `null` before the first) is
-`{state, id, name, size, preview, compatibility, error, verified, active,
+`{job_id, state, id, name, size, preview, compatibility, error, verified, active,
 percent, started_at, finished_at}`, plus `parts_acked` and `parts_total` while
 uploading. `state` is `uploading`, `installing` (the last part was acked; the
 app waits up to 120 seconds for the watch's install result, 4/5),
@@ -333,18 +518,19 @@ these differences:
 
 - No page or static files. Only the routes the MCP tools call answer: `GET
   /status`; `GET`, `POST /notes`; `PATCH`, `DELETE /notes/{uuid}`; `POST
-  /watch/connect`, `/watch/disconnect`, `/watch/sync`; `GET /watch/reminders`;
+  /watch/connect`, `/watch/disconnect`; `GET`, `POST /sync`; `GET /watch/reminders`;
   `GET /device`; `POST /device/find-watch`, `/device/find-phone/stop`,
   `/device/time-sync`; `GET /weather`; `PUT /weather/settings`; `POST
   /weather/refresh`; `GET /music`; `PUT /music/settings`; `GET`, `POST
   /alarms`; `POST /alarms/refresh`; `PUT`, `DELETE /alarms/{id}`; `GET`, `PUT
   /alarms/sleep-mode`; `GET`, `PUT /watch-settings`; `GET`, `POST
   /heart-rate/live`; `GET /watch-faces`; `POST /watch-faces/{id}/activate`;
-  `DELETE /watch-faces/{id}`; `POST /watch-faces/upload`; `GET`, `PUT
-  /contacts` and `/quick-replies`; `POST /health/sync`; `GET /health/days`,
-  `/health/series`, `/health/sleep`, `/health/samples`, `/health/workouts`;
+  `DELETE /watch-faces/{id}`; `POST /watch-faces/upload`;
+  `GET /watch-faces/catalog`, `/watch-faces/catalog/{id}`;
+  `POST /watch-faces/catalog/{id}/install`; `GET`, `PUT /contacts` and `/quick-replies`; `GET /health/days`,
+  `/health/series`, `/health/sleep`, `/health/sleep/night`, `/health/sleep/scores`, `/health/samples`, `/health/workouts`;
   `GET`, `PUT /health/profile`; `GET`, `PUT /notifications`. Anything else
-  (`/export`, `/health/files`, `/health/parse-report`, `/watch/probe-silent`,
+  (`/export`, `/health/files`, `/health/parse-report`, `/health/import`, `/watch/probe-silent`,
   `/health/connect*`, `/notifications/access`, `/weather/permission`,
   `/agents*`) answers 404 `Not available over Wi-Fi`, so a paired computer
   can't read raw health files, open Android screens, pair others or revoke
@@ -524,9 +710,9 @@ hypr-watch export
 at user scope. `mcp` runs the MCP server over stdio.
 `hypr-watch usb [--watch | --release] [--open]` sets up the USB connection
 (and the Mi Fitness handoff below); `pair [--host ip[:port]] [--name name]`
-and `unpair` manage this computer's Wi-Fi pairing. The note commands cover
-notes and watch operations only. Use the MCP tools or HTTP for health and
-notification routes.
+and `unpair` manage this computer's Wi-Fi pairing. `hypr-watch sync` starts
+the same combined sync and returns its initial state. Read `hypr-watch status` for progress. Use the MCP tools or HTTP for
+health reads and notification routes.
 
 ## Companion handoff
 

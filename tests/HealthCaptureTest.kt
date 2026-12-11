@@ -7,6 +7,14 @@ import java.util.zip.CRC32
 
 /** Versions per id hex, keyed as HealthTables keys them (CRC-32, plus n * 2^32 for the n-th other bytes with it), and which are complete. */
 class MemFiles : HealthCapture.Files {
+    val oversizedRecords = LinkedHashMap<String, Pair<Long, Long>>()
+
+    override fun oversized(): Set<String> = oversizedRecords.keys.toSet()
+
+    override fun oversized(id: ByteArray, size: Long, at: Long) {
+        oversizedRecords[HealthCapture.hex(id)] = size to at
+    }
+
     val stored = LinkedHashMap<String, LinkedHashMap<Long, String>>()
     val complete = HashSet<String>()
     val lastSeen = HashMap<String, Long>()
@@ -71,8 +79,7 @@ object HealthCaptureTest {
 
     private fun hex(b: ByteArray): String = HealthCapture.hex(b)
 
-    private class Rig {
-        val files = MemFiles()
+    private class Rig(val files: MemFiles = MemFiles()) {
         val sent = ArrayList<String>()
         val logs = ArrayList<String>()
         val timer = ManualTimer()
@@ -166,11 +173,32 @@ object HealthCaptureTest {
         lateAndStrayFiles()
         chunkValidation()
         limits()
+        oversizedResends()
+        consecutiveTimeouts()
         acks()
         pacing()
         invalidVersions()
+        completion()
 
         println("Health capture lists, versions, reassembly, CRC, timeouts, limits, profile: $assertions assertions passed")
+    }
+
+    private fun completion() {
+        val r = Rig()
+        val first = r.capture.sync()
+        check(first === r.capture.sync() && r.sent == listOf(TODAY), "A joined capture has one completion and one list request")
+        r.capture.onList(1, ByteArray(0))
+        check(!first.isDone, "Today's list alone does not finish a capture")
+        r.capture.onList(2, ByteArray(0))
+        check(first.get().getInt("errors") == 0 && first.get().getLong("last_success_at") == 1_000_000L, "Completion contains this capture's result")
+        val second = r.capture.sync()
+        check(second !== first && !second.isDone, "Next capture has its own completion")
+        r.capture.stop("Watch disconnected during health sync")
+        check(second.get().getInt("errors") == 1 && second.get().getString("last_error") == "Watch disconnected during health sync", "Disconnect completes joined callers with a failure")
+        check(first.get().getInt("errors") == 0 && first.get().getString("last_error") == "", "A later capture cannot replace an earlier result")
+        val third = r.capture.sync()
+        r.timer.fire()
+        check(third.get().getInt("errors") == 1 && third.get().getString("last_error") == "Watch did not list health files", "A list timeout completes joined callers")
     }
 
     private fun profile() {
@@ -468,7 +496,7 @@ object HealthCaptureTest {
         // Never acked before its bytes are stored: a failed save leaves the file unacked.
         val sent = ArrayList<String>()
         val logs = ArrayList<String>()
-        val failing = object : HealthCapture.Files {
+        val failing = object : HealthCapture.Files by MemFiles() {
             override fun seen(ids: List<ByteArray>, at: Long): Set<String> = emptySet()
 
             override fun save(id: ByteArray, crc: Long, data: ByteArray, complete: Boolean, at: Long): Boolean = throw java.io.IOException("disk full")
@@ -501,24 +529,33 @@ object HealthCaptureTest {
         val r = Rig()
         r.capture.start()
         r.capture.onList(1, bytes(a + b))
-        val oversize = "Health file 01020304000301 exceeds 4194304 bytes; it stays on the watch, which sends no other file until it is acknowledged"
-        r.capture.onChunk(chunk(3, 1, ByteArray(HealthCapture.MAX_FILE_BYTES + 1)))
-        check(r.status("last_error") == oversize && r.status("failed") == 1, "4 MB cap")
-        check(r.status("current") == a && r.requests() == listOf(a), "The rest of it is still coming: the next request waits")
-        r.capture.onList(2, bytes("0a0b0c0d000501"))
+        val warning = "1 health file on the watch is too large to fetch and was left there"
+        val big = bytes(a) + ByteArray(HealthCapture.MAX_FILE_BYTES - 6)
+        r.capture.onChunk(chunk(3, 1, big))
+        check(r.status().getJSONArray("skipped").getString(0) == warning && r.status("completed") == 0, "An oversized download warns without counting a file still streaming")
+        check(r.status("current") == a && r.requests() == listOf(a), "The next request waits until the oversized file is drained")
+        val c = "0a0b0c0d000501"
+        r.capture.onList(2, bytes(c))
+        r.capture.onChunk(chunk(3, 2, ByteArray(100)))
+        r.capture.onChunk(chunk(3, 1, big))
         r.capture.onChunk(chunk(3, 2, ByteArray(100)))
         r.capture.onChunk(chunk(3, 3, ByteArray(100)))
-        // Unacked, it blocks the watch's queue (8/5): the run ends there instead of timing out on every later file.
-        check(r.requests() == listOf(a) && r.acks().isEmpty() && r.files.stored.isEmpty(), "Its end requests nothing more; it is neither acked nor stored")
-        check(r.status("state") == "idle" && r.status("deferred") == 2 && r.timer.delays().isEmpty(), "The run ends, both files left for the next sync")
-        check(r.logs.last() == "Health sync finished: 0 fetched (0 new), 1 failed, 0 already stored, 2 left for the next sync" && r.status("last_success_at") == 0L, "and reports them")
-        // One that stops partway ends the run at the chunk timer, without a second error.
-        val r7 = Rig()
-        r7.capture.start()
-        r7.capture.onList(1, bytes(a + b))
-        r7.capture.onChunk(chunk(3, 1, ByteArray(HealthCapture.MAX_FILE_BYTES + 1)))
-        r7.timer.fire()
-        check(r7.requests() == listOf(a) && r7.status("last_error") == oversize && r7.status("deferred") == 1 && r7.status("state") == "idle", "Timeout ends the run quietly")
+        check(r.acks().isEmpty() && r.requests() == listOf(a, b) && r.files.stored.isEmpty(), "The oversized file stays unacked and the queue continues")
+        check(r.files.oversizedRecords[a] == (big.size + 200L to r.now), "The arriving id, size and observation time are recorded")
+        r.capture.onChunk(chunk(1, 1, file(b)))
+        r.capture.onChunk(chunk(1, 1, file(c)))
+        check(r.status("state") == "idle" && r.status("deferred") == 0 && r.status("fetched") == 2, "Later files finish in the same sync")
+        check(r.status("errors") == 0 && r.status("completed") == 3 && r.status("total") == 3, "Each file counts once")
+        val next = r.capture.sync()
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        check(next.get().getJSONArray("skipped").getString(0) == warning && a !in r.acks() && r.requests().count { it == a } == 1, "A second sync remembers the oversize id, leaves it unacked and warns once")
+        val restarted = Rig(r.files)
+        val afterRestart = restarted.capture.sync()
+        restarted.capture.onList(1, ByteArray(0))
+        restarted.capture.onList(2, bytes(a))
+        check(afterRestart.get().getInt("completed") == 1 && restarted.requests().isEmpty() && restarted.acks().isEmpty(), "A new capture object also leaves the oversized file on the watch")
+        check(afterRestart.get().getJSONArray("skipped").getString(0) == warning, "The warning survives capture replacement")
 
         // A trickle of chunks cannot outlast the file deadline.
         val r2 = Rig()
@@ -537,6 +574,20 @@ object HealthCaptureTest {
         r3.capture.onList(1, bytes(ids(1, 2_001).joinToString("")))
         check(r3.status("total") == 2_000 && r3.status("deferred") == 1 && r3.status("state") == "fetching", "2000 fetches per sync; the rest wait for the next")
         check(r3.status("last_error") == "" && r3.requests() == listOf(ids(1, 1)[0]), "Deferral is not an error")
+
+        val joined = r3.capture.sync()
+        check(r3.status("total") == 2_001 && r3.status("deferred") == 0, "A user sync adopts the automatic capture's remaining batch")
+        r3.capture.onList(2, ByteArray(0))
+        for (id in ids(1, 2_001)) r3.capture.onChunk(chunk(1, 1, file(id)))
+        check(joined.get().getInt("fetched") == 2_001 && joined.get().getInt("errors") == 0, "A user sync drains more than MAX_FETCHES_PER_RUN files")
+        check(joined.get().getJSONArray("file_ids").length() == 2_001, "The completion keeps exactly the saved ids for processing")
+
+        val full = Rig()
+        val fullDone = full.capture.sync()
+        full.capture.onList(1, bytes(ids(1, 2_001).joinToString("")))
+        full.capture.onList(2, ByteArray(0))
+        for (id in ids(1, 2_001)) full.capture.onChunk(chunk(1, 1, file(id)))
+        check(fullDone.get().getInt("fetched") == 2_001 && fullDone.get().getInt("deferred") == 0, "A first user sync also drains every listed batch")
 
         // Stored past files do not count toward the fetch limit.
         val r5 = Rig()
@@ -562,6 +613,47 @@ object HealthCaptureTest {
         r4.capture.onList(2, ByteArray(0))
         check(r4.status("last_error") == "Watch sent more than 32 health file lists" && r4.status("state") == "idle", "List cap aborts the run")
         check(r4.timer.delays().isEmpty() && r4.status("failed") == 1, "Abort stops the timer and fails the file in flight")
+    }
+
+    private fun oversizedResends() {
+        val x = "01020304000301"
+        val y = "0a0b0c0d000401"
+        val r = Rig()
+        r.capture.sync()
+        r.capture.onList(1, bytes(x + y))
+        r.capture.onList(2, ByteArray(0))
+        r.timer.fire()
+        check(r.status("current") == y, "X timed out and Y was requested")
+        r.capture.onChunk(chunk(2, 1, bytes(x) + ByteArray(HealthCapture.MAX_FILE_BYTES - 6)))
+        r.capture.onChunk(chunk(2, 2, ByteArray(1)))
+        check(r.acks().isEmpty() && r.status("current") == y, "Late oversized X never acknowledges or finishes Y")
+        check(r.files.oversizedRecords.keys == setOf(x) && r.status("completed") == 1 && r.status("failed") == 0, "The arriving X is marked oversized once, replacing its timeout outcome")
+        r.capture.onChunk(chunk(1, 1, file(y)))
+        check(r.acks() == listOf(y) && r.files.latest(y) != null && r.status("completed") == 2, "Y is acknowledged only after its own bytes are stored")
+
+        val interrupted = Rig()
+        val done = interrupted.capture.sync()
+        interrupted.capture.onList(1, bytes(x))
+        interrupted.capture.onList(2, ByteArray(0))
+        interrupted.capture.onChunk(chunk(2, 1, bytes(x) + ByteArray(HealthCapture.MAX_FILE_BYTES - 6)))
+        interrupted.timer.fire()
+        check(done.get().getInt("completed") == 1 && done.get().getInt("total") == 1 && interrupted.acks().isEmpty(), "An oversized transfer that times out counts once and stays unacked")
+    }
+
+    private fun consecutiveTimeouts() {
+        val ids = (1..8).map { "%08x".format(Integer.reverseBytes(it)) + "000301" }
+        val r = Rig()
+        val done = r.capture.sync()
+        r.capture.onList(1, bytes(ids.joinToString("")))
+        r.capture.onList(2, ByteArray(0))
+        repeat(2) { r.timer.fire() }
+        r.capture.onChunk(chunk(1, 1, file(ids[2])))
+        repeat(2) { r.timer.fire() }
+        check(!done.isDone && r.requests().size == 6, "Receiving a requested file resets consecutive timeouts")
+        r.timer.fire()
+        check(done.get().getString("last_error") == "Watch stopped sending health files; synced 1 of 8", "Three consecutive timeouts end a user sync with readable progress")
+        check(done.get().getInt("completed") == 6 && r.requests().size == 6 && r.timer.delays().isEmpty(), "The failed run leaves no further request or timer")
+        check(r.capture.start(), "Automatic captures can start again after the failed run")
     }
 
     /** Acks and requests are paced by the link's window, held ones resume on link acks, and owed acks wait for a gap between files. */

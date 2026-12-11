@@ -41,8 +41,13 @@ the handoff. It does not restart Gadgetbridge.
 On PC or phone, select **New note**, write the full text, and leave **Send to
 watch** selected. Set a watch title of up to 20 characters. It appears in
 **Reminders** on the watch without an alert. Changes sync automatically while
-Hypr Watch is connected, usually within 15 seconds. **Sync watch** requests
-an immediate check; a large batch needs several cycles.
+Hypr Watch is connected, usually within 15 seconds. **Sync** in the shared bar
+above each tab's content connects the watch if needed, checks all notes and
+fetches health files together. The bar shows the current phase and file
+counts, then "Synced just now" and the completion time. If it fails, the
+reason stays visible with **Retry sync**. Switching tabs or reloading the page
+keeps showing the server's progress. Notes flagged as changed, full or missing
+a watch title need attention before a full sync can finish.
 
 - The watch reports capacity for 20 reminders, shared with any existing items.
 - Full bodies stay in the phone database. The PC reads and edits that same
@@ -70,13 +75,13 @@ Android app through this API.
 
 After each authentication the app sends the health profile, if one is set, and
 then fetches the watch's activity files. It also fetches on screen unlock, at
-most every 15 minutes, and on **Sync now**. The watch lists today's files (8/1)
-and past files (8/2); the app requests each new one (8/3) and receives it on
-channel 5. Raw files go to `health.db` in app storage, one version per file id
-and CRC-32. A version fetched from the past list is marked `complete`; a past
-file without a complete version is fetched once more. The app sends the
-8/5 ack only after a file's raw bytes are stored, so a file is never dropped
-before the phone has it.
+most every 15 minutes, and on the shared **Sync** action. The watch lists
+today's files (8/1) and past files (8/2); the app requests each new one (8/3)
+and receives it on channel 5. Raw files go to `health.db` in app storage, one
+version per file id and CRC-32. A version fetched from the past list is marked
+`complete`; a past file without a complete version is fetched once more. The
+app sends the 8/5 ack only after a file's raw bytes are stored, so a file is
+never dropped before the phone has it.
 
 A background ingest parses each file's newest version into minute, daily,
 sleep, manual-sample and workout tables. Where files overlap, a fixed rank
@@ -140,8 +145,8 @@ Setup registers the local **hypr-watch** MCP server as described in
 
 - `watch_status`, `list_notes`, `read_watch_reminders`
 - `create_note`, `update_note`, `delete_note`
-- `connect_watch`, `disconnect_watch`, `sync_watch_notes`
-- `health_status`, `sync_health`
+- `connect_watch`, `disconnect_watch`, `sync_watch`
+- `health_status`
 - `health_days`, `health_series`, `health_sleep`, `health_samples`, `health_workouts`
 - `health_period_summary`, `health_trend`, `health_sleep_analysis` (computed summaries)
 - `get_health_profile`, `set_health_profile`
@@ -268,7 +273,10 @@ It downloads `org.json` from Maven Central into `build/tests` on first run.
   run sends or deletes, the days to export after an ingest, and repeated,
   failed and resumed exports against a fake Health Connect, including a
   phone clock that steps back or runs ahead.
-- `SyncTest`: `NotesSync` against in-memory stand-ins for the store and watch.
+- `SyncTest` and `NotesBatchTest`: note reconciliation and full batches against
+  in-memory stand-ins for the store and watch.
+- `WatchSyncTest`: combined phases, duplicate requests, counts, completion,
+  partial failures and retry through public functions.
 - `plugin/test/*.test.ts`: MCP parity, health statistics and timezones, bounded
   face uploads, USB companion rollback, CLI operations, shared pairing vectors,
   TLS identity checks, revocation, and transport fallback. These run with

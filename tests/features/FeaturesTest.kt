@@ -68,6 +68,7 @@ object FeaturesTest {
     private fun registration() {
         refuses("Uppercase name") { FeatureRig(Probe("Bad")) }
         refuses("Core status key") { FeatureRig(Probe("watch")) }
+        refuses("Automatic notes status key") { FeatureRig(Probe("notes_sync")) }
         refuses("Duplicate name") { FeatureRig(Probe("a"), Probe("a")) }
         refuses("Session commands are reserved") { FeatureRig(Probe(install = { it.on(1, 27) {} })) }
         refuses("One handler per command") { FeatureRig(Probe("a", install = { it.on(9, 1) {} }), Probe("b", install = { it.on(9, 1) {} })) }
@@ -239,7 +240,6 @@ object FeaturesTest {
         val store = MemHealthStore()
         val health = HealthFeature(store, { path, query -> JSONObject().put("path", path).put("query", JSONObject(query)) }, { JSONObject().put("pending", 0) }) { HealthCaptureTest.DAY }
         val rig = FeatureRig(health)
-        check(error(rig.call("POST", "/api/health/sync")) == "400 Connect the watch first", "Health sync needs the watch")
         val none = rig.call("GET", "/api/health/profile").second
         check(!none.getBoolean("configured") && none.isNull("profile"), "No profile yet")
         check(error(rig.call("PUT", "/api/health/profile", JSONObject().put("height_cm", 1))) == "400 weight_kg must be a number from 20 to 300", "Profile validation")
@@ -247,8 +247,7 @@ object FeaturesTest {
         check(put.first == 200 && !put.second.getBoolean("sent_to_watch") && store.saved != null, "Saved offline, sent later")
         rig.connect()
         check(rig.take() == listOf(HealthCaptureTest.USER_INFO, HealthCaptureTest.TODAY), "Connect: profile, then today's file list")
-        val again = rig.call("POST", "/api/health/sync").second
-        check(!again.getBoolean("started") && again.getJSONObject("health").getString("state") == "listing", "A running sync is not restarted")
+        check(health.capture.sync() === health.capture.sync(), "The combined sync joins the automatic capture")
         check(error(rig.call("GET", "/api/health/files/zz")) == "400 Invalid health file id" && error(rig.call("GET", "/api/health/files/")) == "400 Invalid health file id", "File id validation")
         check(error(rig.call("GET", "/api/health/files/0102030400030f")) == "400 Health file not found", "Unknown file")
         check(
@@ -263,6 +262,41 @@ object FeaturesTest {
         check(status.getString("state") == "listing" && status.getLong("files_stored") == 0L && status.getJSONObject("ingest").getInt("pending") == 0, "Health status")
         rig.disconnect()
         check(rig.status().getJSONObject("health").getString("last_error") == "Watch disconnected during health sync", "Disconnect stops the sync")
+        val offline = try {
+            health.sync()
+            false
+        } catch (e: IllegalStateException) { true }
+        check(offline && health.capture.status().getString("state") == "idle", "Sync between connect and capture refuses a dropped link")
+        check(!health.capture.start() && health.capture.status().getString("state") == "idle", "A refused list send never leaves a stale capture")
+        rig.connect()
+        health.capture.onList(1, ByteArray(0))
+        health.capture.onList(2, ByteArray(0))
+        var checks = 0
+        rig.watch.onConnectedRead = {
+            if (++checks == 2) {
+                rig.watch.onConnectedRead = null
+                rig.disconnect()
+            }
+        }
+        val dropped = try {
+            health.sync()
+            false
+        } catch (e: IOException) { true }
+        check(dropped && health.capture.status().getString("state") == "idle", "A drop after the connected check but before the list send also leaves no capture")
+        rig.connect()
+        val stale = health.sync()
+        rig.connect()
+        check(!stale.isDone && health.sync() === stale, "A connect hook preserves a sync that already started on the authenticated link")
+        rig.disconnect()
+        check(stale.isDone && stale.get().getInt("errors") == 1, "A disconnect completes the old capture")
+        rig.connect()
+        check(health.sync() !== stale && health.capture.status().getString("state") == "listing", "The next connection starts its own capture")
+        val deadLink = health.sync()
+        rig.watch.connected = false
+        try { health.sync() } catch (e: IllegalStateException) { }
+        check(deadLink.isDone, "A stale run is stopped when its link is gone even before the disconnect hook")
+        rig.connect()
+        check(health.sync() !== deadLink, "A stale dead-link capture never blocks the next connection")
     }
 
     /** The export's routes and status through HealthFeature; HealthConnectExportTest covers the export itself. */
@@ -283,7 +317,7 @@ object FeaturesTest {
 
             override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) {}
 
-            override fun sleepSessions(from: String, to: String, limit: Int) = emptyList<SleepRow>()
+            override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = emptyList<SleepRow>()
 
             override fun manualSamples(from: String, to: String, limit: Int) = emptyList<ManualRow>()
 

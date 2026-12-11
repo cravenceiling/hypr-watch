@@ -32,6 +32,9 @@ object AgentsTest {
             window()
             lan()
             limits()
+            check(AgentApi.allowed("POST", "/api/sync") && AgentApi.allowed("GET", "/api/sync"), "Combined sync starts and polls over Wi-Fi")
+            check(!AgentApi.allowed("POST", "/api/watch/sync") && !AgentApi.allowed("POST", "/api/health/sync"), "Old sync routes are not served over Wi-Fi")
+            check(!AgentApi.allowed("POST", "/api/health/import") && !AgentApi.allowed("DELETE", "/api/health/import?from=2026-01-01&to=2026-01-02"), "Health import and its undo stay on loopback")
         } finally {
             dir.deleteRecursively()
         }

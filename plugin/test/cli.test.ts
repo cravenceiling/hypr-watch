@@ -84,7 +84,7 @@ require('node:http').get(process.argv.at(-1),r=>r.resume());
       {path:'/api/watch/connect',method:'POST',data:{},authorization:'Bearer '+token},
       {path:'/api/watch/disconnect',method:'POST',data:{},authorization:'Bearer '+token},
       {path:'/api/watch/reminders',method:'GET',data:null,authorization:'Bearer '+token},
-      {path:'/api/watch/sync',method:'POST',data:{},authorization:'Bearer '+token},
+      {path:'/api/sync',method:'POST',data:{},authorization:'Bearer '+token},
       {path:'/api/export',method:'GET',data:null,authorization:'Bearer '+token},
       {path:'/api/notes',method:'POST',data:{title:'Example',body:'Body',watch_title:'Short',done:false,watch_enabled:true},authorization:'Bearer '+token},
       {path:'/api/notes/42',method:'PATCH',data:{title:'Edited',done:true},authorization:'Bearer '+token},

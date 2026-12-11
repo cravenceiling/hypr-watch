@@ -102,9 +102,14 @@ go out only between files: before the next request, after a file that arrived
 late, or while the requested file has not started. A file too short or with a
 bad CRC is fetched once more, then stored as an invalid version (keyed by the
 CRC-32 of all its bytes; ingest reports it invalid) and acked. A file over
-4 MB is not stored or acked; its remaining chunks are drained and the run ends
-there, the files still queued deferred to the next sync, since the watch sends
-nothing more until it is acked. HealthIngest runs on a
+4 MB is not stored or acked. Its arriving id, observed size and time are kept
+in health.db settings; its remaining chunks are drained and later syncs leave
+that id unrequested. Sync status shows one warning with the number left on
+the watch. The arriving id is checked even when its buffer was discarded.
+Three consecutive file timeouts end a capture with its fetched/total counts.
+Automatic captures fetch up to
+2,000 files; a user sync drains all listed files, including any deferred by
+the automatic capture it joins. HealthIngest runs on a
 background thread after each new version. For each id it keeps the rows of the
 newest version that parses, in minute, daily, sleep, manual-sample and workout
 tables. Any new version of an id makes it pending again, even one whose
@@ -194,16 +199,40 @@ such an edit reads the block again, as does a read-back still missing after
 so a reply to a read sent before the latest write neither confirms it nor
 replaces the cached block.
 
-NotesSync serializes cycles. It records an intent in SQLite before a write
-and verifies the result with a fresh list before binding an id. An interrupted
-write or initial capability probe is reconciled before any further writes.
-A full note cannot be deleted while either intent refers to it, and deletion
-checks run under the same store lock used by sync. One mutation per cycle limits
-long Bluetooth stalls. Id, title, source, no-alert mode and write timestamp
-identify bridge-owned tasks. Changes to those identity fields pause mutation.
+WatchSync coordinates the shared Sync control and `POST /api/sync` on its own
+worker. Its explicit phase is idle, connecting, notes, health, processing, done
+or failed. A second request joins the run. It connects through Connects, joins
+or starts HealthCapture, drains the notes batch on NotesSync's worker, polls
+capture counts, and waits for a HealthIngest pass before completing. Capture
+returns one completion future per run, so a later automatic capture cannot
+replace the result a caller joined. Notes needing attention, capture errors,
+deferred files or processing failures report failed; oversized files are
+reported with one warning without failing the run. Each file contributes once
+to completed progress, after its transfer ends. A note failure still lets
+health finish. `GET /api/sync` and `/status.sync` expose the phase, counts,
+readable error and times. The last complete success is persisted in notes meta.
+The shared top bar polls once a second on every tab while running, then shows
+relative and absolute completion times or a persistent error with Retry sync.
+Automatic sync schedules remain independent, with their details in
+`notes_sync` and `health` also shown by the shared control. The processing
+pass retries pending raw files but reports failures only for ids saved by the
+joined capture, so another capture cannot fail it by adding pending files.
+The optional Health Connect export follows ingest
+and is outside the combined run.
+
+NotesSync serializes cycles. It records an intent in SQLite before a write and
+verifies the result with a fresh list before binding an id. An interrupted
+write or initial capability probe is reconciled before any further writes. A
+full note cannot be deleted while either intent refers to it, and deletion
+checks run under the same store lock used by sync. Automatic cycles make one
+mutation to limit long Bluetooth stalls. A requested full sync repeats these
+verified cycles until the batch is checked, including the second read for
+removals. Reads confirming a missing write, probe or reminder wait at least
+15 seconds before another cycle can count a missing read. Id, title, source, no-alert mode and write timestamp identify
+bridge-owned tasks. Changes to those identity fields pause mutation.
 Completion is the supported exception: unchanged identity text/source/mode,
-completed status and a monotonic timestamp must survive a second read.
-Two authoritative reads confirm disappearance, including an empty final list.
+completed status and a monotonic timestamp must survive a second read. Two
+authoritative reads confirm disappearance, including an empty final list.
 
 UI saves use an optional revision precondition to avoid overwriting a note
 changed on another device. All full note data remains in the SQLite notes
@@ -266,3 +295,26 @@ request holds a partial wakelock from its finished handshake for at most 45
 seconds; nothing keeps the phone or Wi-Fi awake between requests. The pairing
 window runs on elapsedRealtime. An unreadable agents.json is moved aside and
 the service starts with Wi-Fi access off.
+
+
+Sleep detail uses a deterministic phone-side score. Every night uses the same
+point table, including nights whose REM measurement is missing. Deep/light/REM inputs
+at zero or missing use the described 30%/50%/remainder fallback for scoring only;
+the API marks these factors assumed and never invents measured stage segments.
+Ratios truncate to integer percentages, and the final weighted score truncates
+toward zero. Only finished non-nap sessions contribute; sessions ending on the
+same local day are combined and must total at least 180 minutes. Regularity compares the previous local wakeup day's
+night, with the neutral 41-minute default when absent. This is a local estimate,
+not a guarantee of the score other apps show. Signed watch timezone offsets
+supply the local bedtime, including timezones west of UTC.
+
+Health schema 8 renames quality to breathing_quality and adds per-session nap,
+wake-count, assist-series and bed metadata. The upgrade copies existing sleep
+rows inside the database upgrade transaction, retaining raw files and settings.
+Parser version 4 then re-ingests stored raw versions. v5 validity starts at
+startTime. v6's fixed HRV header and HRV series are consumed in schema order;
+HR, SpO2, HRV and snore samples are retained by session. Respiration and RR
+packets are retained as undecoded payloads because their sample widths, units
+and timestamp scale are not documented. No breathing-rate values are guessed.
+Subtype 2 v2 naps use timestamp/stage changes, with NOT_SLEEP delimiting naps.
+The opaque feature tail is not re-staged with the proprietary phone model.

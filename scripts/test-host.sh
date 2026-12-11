@@ -29,8 +29,8 @@ kotlinc -jvm-target 17 -Werror -d "$root/build/tests/protocol" "$src/Proto.kt" "
 # Watch features are Android-free *Feature.kt files; each tests/features/*Test.kt object runs here.
 # HealthFeature serves the Health Connect export's routes, so the export and the health rows it reads compile here too.
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/link" "$src/Proto.kt" "$src/Frames.kt" "$src/HealthCapture.kt" \
- "$src/HealthConnectExport.kt" "$src/HealthApi.kt" "$src/HealthIngest.kt" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt \
- "$src/WatchNotifications.kt" "$src/DataUpload.kt" "$src/WatchSession.kt" "$src/WatchAuth.kt" "$src/WatchCrypto.kt" "$src/Http.kt" "$src/Phone.kt" "$src"/*Feature.kt "$src/WatchReconnect.kt" "$src/LinkGuards.kt" \
+ "$src/HealthConnectExport.kt" "$src/HealthApi.kt" "$src/HealthSleepScore.kt" "$src/HealthIngest.kt" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt \
+ "$src/WatchNotifications.kt" "$src/WatchFaceStore.kt" "$src/DataUpload.kt" "$src/WatchSession.kt" "$src/WatchAuth.kt" "$src/WatchCrypto.kt" "$src/Http.kt" "$src/Phone.kt" "$src"/*Feature.kt "$src/WatchReconnect.kt" "$src/LinkGuards.kt" \
  "$root/tests/LinkTest.kt" "$root/tests/HealthCaptureTest.kt" "$root/tests/SessionTest.kt" "$root/tests/ReconnectTest.kt" "$root"/tests/features/*.kt
 "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.LinkTest
 "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.HealthCaptureTest
@@ -43,18 +43,24 @@ kotlinc -jvm-target 17 -Werror -d "$root/build/tests/health" "$src/HealthFileId.
 "$jdk/bin/java" -cp "$root/build/tests/health:$kotlin_stdlib" local.hyprwatch.HealthParsersTest
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/notifications" "$src/Proto.kt" "$src/WatchNotifications.kt" "$src/NotificationFilter.kt" "$root/tests/NotificationsTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/notifications:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotificationsTest
-kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/ingest" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt "$src/HealthIngest.kt" "$src/HealthApi.kt" \
+kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/ingest" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt "$src/HealthIngest.kt" "$src/HealthApi.kt" "$src/HealthSleepScore.kt" \
  "$src/HealthTables.kt" "$src/HealthCapture.kt" "$src/Proto.kt" "$src/Frames.kt" "$src/Http.kt" "$src/HealthConnectExport.kt" \
- "$root/tests/JdbcSql.kt" "$root/tests/HealthIngestTest.kt" "$root/tests/HealthTablesTest.kt" "$root/tests/HealthConnectExportTest.kt"
+ "$src/HealthImport.kt" "$root/tests/JdbcSql.kt" "$root/tests/HealthIngestTest.kt" "$root/tests/HealthTablesTest.kt" "$root/tests/HealthSleepScoreTest.kt" "$root/tests/HealthSleepApiTest.kt" \
+ "$root/tests/HealthConnectExportTest.kt" "$root/tests/HealthImportTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/ingest:$root/build/tests/json.jar:$sqlite_jar:$kotlin_stdlib" local.hyprwatch.HealthIngestTest
+"$jdk/bin/java" -cp "$root/build/tests/ingest:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.HealthSleepScoreTest
+"$jdk/bin/java" -cp "$root/build/tests/ingest:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.HealthSleepApiTest
 "$jdk/bin/java" -cp "$root/build/tests/ingest:$root/build/tests/json.jar:$sqlite_jar:$kotlin_stdlib" local.hyprwatch.HealthConnectExportTest
+"$jdk/bin/java" -cp "$root/build/tests/ingest:$root/build/tests/json.jar:$sqlite_jar:$kotlin_stdlib" local.hyprwatch.HealthImportTest
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/http" "$src/Http.kt" "$root/tests/HttpTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/http:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.HttpTest
 kotlinc -jvm-target 17 -Werror -d "$root/build/tests/backup" "$src/Backup.kt" "$root/tests/BackupTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/backup:$kotlin_stdlib" local.hyprwatch.BackupTest
 # Host stubs replace NotesStore and WatchConnection; NotesSync and SyncGuards are the real sources.
-kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/host-tests" "$root"/tests/host/local/hyprwatch/*.kt "$src/NotesSync.kt" "$src/SyncGuards.kt"
+kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/host-tests" "$root"/tests/host/local/hyprwatch/*.kt "$src/NotesSync.kt" "$src/SyncGuards.kt" "$src/WatchSync.kt"
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.SyncTest
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesBatchTest
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.WatchSyncTest
 # Agents on Wi-Fi: pairing against the PC's vectors, agent tokens, and the LAN listener's routes and refusals.
 rm -rf "$root/build/tests/agents"
 mkdir -p "$root/build/tests/agents"
@@ -62,3 +68,4 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root
 "$jdk/bin/java" -cp "$root/build/tests/agents:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.AgentsTest "$root/tests/agent-pairing-vectors.json"
 
 (cd "$root/plugin" && node --test test/*.test.ts)
+node --test "$root/tests/ui-sync.test.cjs"

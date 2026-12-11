@@ -32,6 +32,7 @@ enum class HealthDetailType(val code: Int, val fetchOrder: Int) {
 
 enum class HealthSubtype(val type: HealthFileType, val code: Int) {
     ACTIVITY_DAILY(HealthFileType.ACTIVITY, 0x00),
+    ACTIVITY_NAP(HealthFileType.ACTIVITY, 0x02),
     ACTIVITY_SLEEP_STAGES(HealthFileType.ACTIVITY, 0x03),
     ACTIVITY_MANUAL_SAMPLES(HealthFileType.ACTIVITY, 0x06),
     ACTIVITY_SLEEP(HealthFileType.ACTIVITY, 0x08),

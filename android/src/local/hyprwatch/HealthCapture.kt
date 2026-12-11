@@ -1,10 +1,13 @@
 package local.hyprwatch
 
 import org.json.JSONObject
+import org.json.JSONArray
+import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.time.LocalDate
 import java.time.Period
 import java.time.format.DateTimeParseException
+import java.util.concurrent.CompletableFuture
 import java.util.zip.CRC32
 import kotlin.math.roundToInt
 
@@ -17,11 +20,11 @@ import kotlin.math.roundToInt
 /**
  * Captures raw activity files, one requested at a time. Driven by the Bluetooth reader thread
  * (lists, chunks, link acks) and the timer thread; every entry point is short and holds this
- * object's lock, and no thread waits for a file. A file is acked (8/5) only after its raw bytes are
- * stored: the watch sends nothing more until the previous file is acked, and drops acked files. So a
+ * object's lock, and no thread waits for a file. A file is acked (8/5) after its raw bytes are
+ * stored: the watch waits for that ack, and drops acked files. So a
  * past id already stored complete is acked again when listed, and a damaged file is fetched once
- * more, then stored as an invalid version and acked. A file over [MAX_FILE_BYTES] stays unacked, so
- * the watch sends nothing after it: the run ends there. File ids stay opaque 7-byte arrays.
+ * more, then stored as an invalid version and acked. A file over [MAX_FILE_BYTES] is drained,
+ * left unacked and remembered across restarts so it is not requested again. File ids stay opaque 7-byte arrays.
  *
  * Acks and requests (8/3) are paced sends: the link takes them while fewer frames than the watch's
  * tx window await an ack, so a burst of acks never fills the send window for other features. One
@@ -41,6 +44,10 @@ class HealthCapture(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     interface Files {
+        fun oversized(): Set<String>
+
+        fun oversized(id: ByteArray, size: Long, at: Long)
+
         /** Hex ids among [ids] with a complete version, each marked as listed at [at], in one transaction. */
         fun seen(ids: List<ByteArray>, at: Long): Set<String>
 
@@ -62,29 +69,37 @@ class HealthCapture(
 
     /**
      * The requested file. [received] counts contiguous chunks; 0 until chunk 1 of [count] arrives.
-     * An [oversize] file's remaining chunks are counted but not kept, so the run ends after its last.
+     * An [oversize] file's remaining chunks are counted but not kept.
      */
     private class Transfer(val id: ByteArray, val deadline: Long) {
         val buffer = ByteArrayOutputStream()
         var count = 0
         var received = 0
         var oversize = false
+        var arrivingId: ByteArray? = null
+        var size = 0L
 
         fun restart() {
             buffer.reset()
             count = 0
             received = 0
             oversize = false
+            arrivingId = null
+            size = 0L
         }
     }
 
     private class Run {
+        val completion = CompletableFuture<JSONObject>()
         var lists = Lists.AWAIT_TODAY
         var listReplies = 0
 
         /** Id hex -> whether it came from the past list, so a fetched version is complete. */
         val listed = HashMap<String, Boolean>()
         val queue = ArrayDeque<ByteArray>()
+        val deferred = ArrayDeque<ByteArray>()
+        var full = false
+        var timeouts = 0
         var transfer: Transfer? = null
 
         /** Hex ids fetched again after a damaged copy. */
@@ -103,12 +118,16 @@ class HealthCapture(
     /** Stored ids whose 8/5 the link has not taken yet, oldest first; a disconnect forgets them, and the next lists name them again. */
     private val unacked = ArrayDeque<ByteArray>()
 
-    // Results of the latest run; id hex -> stored.
-    private val results = HashMap<String, Boolean>()
-    private var total = 0
+    private enum class Outcome { STORED, FAILED, OVERSIZED }
+
+    private val results = HashMap<String, Outcome>()
+    private var oversized = emptySet<String>()
+    private val targeted = HashSet<String>()
+    private val total: Int get() = targeted.size
     private var stored = 0
     private var known = 0
     private var deferred = 0
+    private val skipped = LinkedHashSet<String>()
     private var runErrors = 0
     private var startedAt = 0L
     private var lastError = ""
@@ -118,17 +137,35 @@ class HealthCapture(
     @Synchronized
     fun start(): Boolean {
         if (run != null) return false
+        oversized = files.oversized()
         run = Run()
         results.clear()
-        total = 0
+        targeted.clear()
         stored = 0
         known = 0
         deferred = 0
+        skipped.clear()
         runErrors = 0
         startedAt = clock()
-        port.send(fetchToday(), false)
+        if (!port.send(fetchToday(), false)) {
+            stop("Watch is not connected or could not accept a health request. Try syncing again.")
+            return false
+        }
         arm(LIST_TIMEOUT_MS)
         return true
+    }
+
+    /** Joins this capture, including one started by authentication or screen unlock. */
+    @Synchronized
+    fun sync(): CompletableFuture<JSONObject> {
+        if (run == null && !start()) throw IOException(lastError)
+        val r = run!!
+        r.full = true
+        r.queue.addAll(r.deferred)
+        targeted.addAll(r.deferred.map { hex(it) })
+        r.deferred.clear()
+        deferred = 0
+        return r.completion
     }
 
     /** Rate-limited start for automatic triggers such as screen unlock. */
@@ -160,15 +197,23 @@ class HealthCapture(
             val complete = if (sub == 2 && fresh.isNotEmpty()) files.seen(fresh, clock()) else emptySet()
             for (id in fresh) {
                 when {
+                    hex(id) in oversized -> {
+                        skipped.add(hex(id))
+                        results[hex(id)] = Outcome.OVERSIZED
+                        targeted.add(hex(id))
+                    }
                     hex(id) in complete -> {
                         known++
                         // Listed again, so its ack was lost or never sent. Sent between files.
                         unacked.addLast(id)
                     }
-                    total >= MAX_FETCHES_PER_RUN -> deferred++
+                    !r.full && total >= MAX_FETCHES_PER_RUN -> {
+                        r.deferred.addLast(id)
+                        deferred++
+                    }
                     else -> {
                         r.queue.addLast(id)
-                        total++
+                        targeted.add(hex(id))
                     }
                 }
             }
@@ -215,17 +260,53 @@ class HealthCapture(
         // Not this file's data (a late file's tail, a resend): the chunk timer decides if it is lost.
         if (problem != null) return log("Ignored activity $problem")
         if (index == 1) t.restart()
-        if (!t.oversize && t.buffer.size() + chunk.size - 4 > MAX_FILE_BYTES) {
-            error("Health file ${hex(t.id)} exceeds $MAX_FILE_BYTES bytes; it stays on the watch, which sends no other file until it is acknowledged")
-            if (results[hex(t.id)] != true) results[hex(t.id)] = false
+        val length = chunk.size - 4
+        // Keep the arriving id even when the oversized payload is discarded.
+        if (t.arrivingId == null && t.buffer.size() + length >= 7) {
+            t.arrivingId = (t.buffer.toByteArray() + chunk.copyOfRange(4, minOf(chunk.size, 11))).copyOf(7)
+        }
+        t.size += length
+        // Chunk 1 already proves the size, so a link too slow to reach 4 MB before the file
+        // deadline still records the file as oversized instead of timing out on every sync.
+        val becameOversize = !t.oversize &&
+            (t.size > MAX_FILE_BYTES || (index == 1 && (count - 1).toLong() * length > MAX_FILE_BYTES))
+        if (becameOversize) {
             t.oversize = true
             t.buffer.reset()
         }
-        if (!t.oversize) t.buffer.write(chunk, 4, chunk.size - 4)
+        if (t.oversize) {
+            val id = t.arrivingId!!
+            if ((becameOversize || index == count) && hex(id) in r.listed) {
+                try {
+                    files.oversized(id, t.size, clock())
+                } catch (e: Exception) {
+                    return abort(r, "Could not record oversized health file ${hex(id)}: ${e.message}")
+                }
+                skipped.add(hex(id))
+            }
+        } else {
+            t.buffer.write(chunk, 4, length)
+        }
         t.count = count
         t.received = index
         if (index != count) return armTransfer(t)
-        if (t.oversize) return blocked(r)
+        if (t.oversize) {
+            val id = t.arrivingId!!
+            if (hex(id) !in r.listed) {
+                error("Watch sent file ${hex(id)} when asked for ${hex(t.id)}")
+            } else {
+                r.queue.removeAll { it.contentEquals(id) }
+                targeted.add(hex(id))
+                results[hex(id)] = Outcome.OVERSIZED
+            }
+            if (!id.contentEquals(t.id)) {
+                t.restart()
+                return armTransfer(t)
+            }
+            r.timeouts = 0
+            r.transfer = null
+            return next(r)
+        }
         val data = t.buffer.toByteArray()
         val n = data.size
         val id = data.copyOf(7)
@@ -234,6 +315,7 @@ class HealthCapture(
             t.restart()
             return armTransfer(t)
         }
+        r.timeouts = 0
         if (n < 13) return damaged(r, data, "is too short ($n bytes)")
         val crc = crc32(data, n - 4)
         if (crc != u32le(data, n - 4)) return damaged(r, data, "failed its CRC check")
@@ -261,7 +343,7 @@ class HealthCapture(
         val failure = store(r, t.id, crc32(data, data.size), data)
         if (failure != null) {
             error(failure)
-            results[key] = false
+            results[key] = Outcome.FAILED
         }
         next(r)
     }
@@ -280,15 +362,6 @@ class HealthCapture(
         flushAcks()
     }
 
-    /** The oversize file in flight has ended: the watch sends nothing more until it is acked, so the run ends and the queue waits for the next sync. */
-    private fun blocked(r: Run) {
-        r.transfer = null
-        deferred += r.queue.size
-        r.queue.clear()
-        flushAcks()
-        finish()
-    }
-
     /** Disconnect: drop the run; files not stored or not acked are listed again next sync. */
     @Synchronized
     fun stop(reason: String) {
@@ -296,30 +369,37 @@ class HealthCapture(
         if (run == null) return
         error(reason)
         stopTimer()
+        val completion = run!!.completion
         run = null
+        completion.complete(status().put("file_ids", JSONArray(results.filterValues { it == Outcome.STORED }.keys)))
     }
 
     @Synchronized
     fun status(): JSONObject {
         val t = run?.transfer
-        val fetched = results.values.count { it }
-        val failed = results.size - fetched
+        val fetched = results.values.count { it == Outcome.STORED }
+        val failed = results.values.count { it == Outcome.FAILED }
         val (state, message) = when {
             run == null -> "idle" to "Idle"
-            t != null -> "fetching" to "Fetching ${results.size + 1} of $total"
+            t != null -> "fetching" to "Fetching ${minOf(total, results.size + if (hex(t.id) in results) 0 else 1)} of $total"
             unacked.isNotEmpty() -> "acking" to "Acknowledging ${unacked.size} stored files"
             run!!.held -> "waiting" to "Waiting for room in the send window"
             else -> "listing" to "Listing health files"
         }
+        val warning = if (skipped.size == 1) "1 health file on the watch is too large to fetch and was left there"
+            else "${skipped.size} health files on the watch are too large to fetch and were left there"
         val j = JSONObject()
             .put("state", state)
             .put("message", message)
             .put("total", total)
+            .put("completed", results.size)
             .put("fetched", fetched)
             .put("new_versions", stored)
             .put("failed", failed)
+            .put("errors", runErrors)
             .put("already_stored", known)
             .put("deferred", deferred)
+            .put("skipped", JSONArray(if (skipped.isEmpty()) emptyList<String>() else listOf(warning)))
             .put("last_started_at", startedAt)
             .put("last_success_at", lastSuccessAt)
             .put("last_error", lastError)
@@ -358,9 +438,11 @@ class HealthCapture(
 
     private fun finish() {
         stopTimer()
+        val r = run!!
         run = null
         if (runErrors == 0) lastSuccessAt = clock()
-        log("Health sync finished: ${results.values.count { it }} fetched ($stored new), ${results.values.count { !it }} failed, $known already stored, $deferred left for the next sync")
+        r.completion.complete(status().put("file_ids", JSONArray(results.filterValues { it == Outcome.STORED }.keys)))
+        log("Health sync finished: ${results.values.count { it == Outcome.STORED }} fetched ($stored new), ${results.values.count { it == Outcome.FAILED }} failed, $known already stored, $deferred left for the next sync")
     }
 
     /** Null when stored or already stored, else why not. */
@@ -370,7 +452,8 @@ class HealthCapture(
         } catch (e: Exception) {
             return "Could not store health file ${hex(id)}: ${e.message}"
         }
-        results[hex(id)] = true
+        targeted.add(hex(id))
+        results[hex(id)] = Outcome.STORED
         log("Received health file ${hex(id)} (${data.size} bytes)")
         unacked.addLast(id)
         return null
@@ -389,16 +472,17 @@ class HealthCapture(
     private fun skip(r: Run, message: String) {
         error(message)
         val key = hex(r.transfer!!.id)
-        if (results[key] != true) results[key] = false
+        if (results[key] != Outcome.STORED) results[key] = Outcome.FAILED
         r.transfer = null
         next(r)
     }
 
     private fun abort(r: Run, message: String) {
         error(message)
-        r.transfer?.let { t -> if (results[hex(t.id)] != true) results[hex(t.id)] = false }
+        r.transfer?.let { t -> if (results[hex(t.id)] != Outcome.STORED) results[hex(t.id)] = Outcome.FAILED }
         stopTimer()
         run = null
+        r.completion.complete(status().put("file_ids", JSONArray(results.filterValues { it == Outcome.STORED }.keys)))
     }
 
     private fun error(message: String) {
@@ -429,8 +513,8 @@ class HealthCapture(
         cancelTimer = null
         val r = run ?: return
         val t = r.transfer
-        if (t != null && t.oversize) return blocked(r)
         if (t != null) {
+            if (++r.timeouts >= 3) return abort(r, "Watch stopped sending health files; synced ${results.values.count { it == Outcome.STORED }} of $total")
             val late = clock() >= t.deadline
             skip(r, if (late) "Health file ${hex(t.id)} did not finish within ${FILE_DEADLINE_MS / 1000} s" else "Timed out waiting for health file ${hex(t.id)}")
             return
@@ -445,7 +529,7 @@ class HealthCapture(
         const val LIST_TIMEOUT_MS = 10_000L
         const val FILE_DEADLINE_MS = 120_000L
         const val MAX_FILE_BYTES = 4 * 1024 * 1024
-        /** Ids fetched in one sync; the rest stay unstored and are fetched by the next one. */
+        /** Automatic captures stop here; a user sync drains the full listed queue. */
         const val MAX_FETCHES_PER_RUN = 2_000
 
         /** Bounds memory for distinct listed ids, stored or not. */

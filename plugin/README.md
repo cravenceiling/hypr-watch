@@ -30,10 +30,12 @@ Pairing pins the phone's TLS identity. Credentials stay in
 `unpair` deletes the local copy. To invalidate access, revoke the computer
 under **Paired computers** on the phone.
 
-The 50 tools cover notes, watch connection, alarms, sleep schedules, weather,
+The 54 tools cover notes, watch connection, alarms, sleep schedules, weather,
 music, watch faces, contacts, quick replies, notifications, health records, and
-health summaries. Firmware, raw health files, backups, and watch keys are not
-exposed. Wi-Fi serves the API only. Allow unrestricted battery use on the
+health summaries, per-night sleep details and sleep score history. Firmware, raw health files, backups, and watch keys are not
+exposed. `sync_watch` starts or joins one notes and health sync, connecting
+when needed. Read `watch_status.sync` for progress, completion time and errors.
+Wi-Fi serves the API only. Allow unrestricted battery use on the
 phone if agent access stops while idle.
 
 `HYPR_WATCH_TRANSPORT=auto` tries paired Wi-Fi first and falls back to USB only

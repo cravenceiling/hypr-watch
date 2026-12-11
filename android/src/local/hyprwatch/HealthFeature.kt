@@ -50,11 +50,6 @@ class HealthFeature(
         }
         host.onChunk { capture.onChunk(it) }
         host.onAcked { capture.onAcked() }
-        host.route("POST", "/api/health/sync") {
-            require(host.connected) { "Connect the watch first" }
-            val started = capture.start()
-            JSONObject().put("started", started).put("health", status())
-        }
         host.route("GET", "/api/health/files") { JSONObject().put("files", store.list()) }
         host.route("GET", "/api/health/files/{file*}") { r ->
             val m = Regex("([0-9a-f]{14})(?:/([0-9a-f]{8,12}))?").matchEntire(r.params.getValue("file")) ?: throw IllegalArgumentException("Invalid health file id")
@@ -117,7 +112,15 @@ class HealthFeature(
         if (host.connected) capture.startIfDue(intervalMs)
     }
 
+    fun sync(): java.util.concurrent.CompletableFuture<JSONObject> {
+        if (!host.connected) {
+            capture.stop("Watch disconnected during health sync")
+            throw IllegalStateException("Watch disconnected before health sync. Try syncing again.")
+        }
+        return capture.sync()
+    }
+
     private companion object {
-        val READS = listOf("days", "series", "sleep", "samples", "workouts", "parse-report").map { "/api/health/$it" }
+        val READS = listOf("days", "series", "sleep", "sleep/night", "sleep/scores", "samples", "workouts", "parse-report").map { "/api/health/$it" }
     }
 }

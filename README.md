@@ -19,7 +19,8 @@ your data stays on your phone.
   title on the watch's Reminders app.
 - **Health.** Fetches steps, heart rate, SpO2, stress, sleep stages and
   workouts from the watch into a local database, with a dashboard on the phone
-  and PC. Optional export to Health Connect.
+  and PC. Optional export to Health Connect. A shared Sync control checks
+  notes and health together and shows progress, completion time and errors.
 - **Notifications and calls.** Forwards the apps you pick, and incoming calls.
 - **Alarms.** Reads and edits the watch's alarms and sleep schedule.
 - **Weather, music, watch faces.** Pushes forecasts, controls phone media, and

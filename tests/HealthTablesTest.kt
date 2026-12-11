@@ -10,9 +10,11 @@ object HealthTablesTest {
         this.eq = eq
         migrations()
         durability()
+        oversizedPersistence()
         plans()
         sleepUpdates()
         invalidVersions()
+        sleepDetailsRoundTrip()
     }
 
     private fun file(id: HealthFileId, body: ByteArray): ByteArray {
@@ -52,6 +54,7 @@ object HealthTablesTest {
         )
         t5.save(sample.copyOf(7), sampleCrc, sample, true, 1_000)
         v5.exec("INSERT INTO health_ingest VALUES (?,?,?,'parsed',NULL,5)", sampleId, sampleCrc, HealthIngest.PARSER_VERSION)
+        oldSleep(v5)
         t5.upgrade(5)
         eq(shape(v5), expected, "version 5 upgrades to the current schema")
         eq(v5.rows("SELECT id_hex,crc,status,versions FROM health_ingest"), listOf("$sampleId|$sampleCrc|parsed|0"), "marks kept without a version count")
@@ -63,9 +66,36 @@ object HealthTablesTest {
         t6.create()
         v6.exec("ALTER TABLE health_ingest DROP COLUMN seq")
         v6.exec("INSERT INTO health_ingest VALUES (?,?,?,'parsed',NULL,5,1)", sampleId, sampleCrc, HealthIngest.PARSER_VERSION)
+        oldSleep(v6)
         t6.upgrade(6)
         eq(shape(v6), expected, "version 6 upgrades to the current schema")
         eq(v6.rows("SELECT id_hex,versions,seq FROM health_ingest"), listOf("$sampleId|1|0"), "marks kept, numbered 0")
+
+        val v7 = JdbcSql()
+        val t7 = HealthTables(v7)
+        t7.create()
+        t7.save(sample.copyOf(7), sampleCrc, sample, true, 1000)
+        v7.exec("INSERT INTO settings VALUES ('profile','kept')")
+        v7.exec("INSERT INTO health_sleep(bed_time,file_rank,wakeup_time,date,tz_offset,finished,breathing_quality,stages,source) VALUES (1,1,2,'2026-01-01',0,1,88,'[]',2)")
+        oldSleep(v7)
+        t7.upgrade(7)
+        eq(shape(v7), expected, "version 7 upgrades to the current schema")
+        eq(v7.rows("SELECT breathing_quality,nap,signals FROM health_sleep"), listOf("88|0|[]"), "existing sleep survives migration")
+        eq(t7.raw(sampleId, sampleCrc)?.toList(), sample.toList(), "migration retains historical raw files")
+        eq(t7.setting("profile"), "kept", "migration retains settings")
+
+        // Version 8: the minutes' date index without file_rank; imported rows (file_rank -1) and watch rows stay.
+        val v8 = JdbcSql()
+        val t8 = HealthTables(v8)
+        t8.create()
+        v8.exec("DROP INDEX health_minutes_date")
+        v8.exec("CREATE INDEX health_minutes_date ON health_minutes(date)")
+        v8.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps) VALUES (60,-1,'1970-01-01',0,5),(60,7,'1970-01-01',0,6),(120,-1,'1970-01-01',0,7)")
+        v8.exec("INSERT INTO health_sleep(bed_time,file_rank,wakeup_time,date,tz_offset,finished,stages,source,win) VALUES (1,-1,2,'1970-01-01',0,1,'[]',0,1)")
+        val before = v8.rows("SELECT * FROM health_minutes ORDER BY time,file_rank") + v8.rows("SELECT * FROM health_sleep")
+        t8.upgrade(8)
+        eq(shape(v8), expected, "version 8 upgrades to the current schema")
+        eq(v8.rows("SELECT * FROM health_minutes ORDER BY time,file_rank") + v8.rows("SELECT * FROM health_sleep"), before, "every row survives, imported ones too")
 
         // Version 1: one copy per id, CRC-32 in the file's last 4 bytes, and a made-up profile.
         val v1 = JdbcSql()
@@ -84,6 +114,13 @@ object HealthTablesTest {
         eq(t1.raw(sampleId, sampleCrc)?.toList(), sample.toList(), "raw bytes intact")
     }
 
+    private fun oldSleep(sql: JdbcSql) {
+        for (column in listOf("nap", "wake_count", "signals", "respiration_packets", "efficiency", "latency_seconds", "in_bed_seconds", "into_bed_time", "leave_bed_time")) {
+            sql.exec("ALTER TABLE health_sleep DROP COLUMN $column")
+        }
+        sql.exec("ALTER TABLE health_sleep RENAME COLUMN breathing_quality TO quality")
+    }
+
     /** A file is acked, and the watch deletes it, once its commit returns: that commit must survive a power cut. */
     private fun durability() {
         val dir = java.nio.file.Files.createTempDirectory("health-db")
@@ -95,6 +132,50 @@ object HealthTablesTest {
         eq(sql.rows("PRAGMA synchronous"), listOf("2"), "configure syncs each commit (FULL)")
         sql.conn.close()
         dir.toFile().deleteRecursively()
+    }
+
+    private fun oversizedPersistence() {
+        val dir = java.nio.file.Files.createTempDirectory("health-oversized")
+        val database = dir.resolve("health.db")
+        try {
+            repeat(3) { attempt ->
+                val sql = JdbcSql(java.sql.DriverManager.getConnection("jdbc:sqlite:$database"))
+                try {
+                    val tables = HealthTables(sql)
+                    if (attempt == 0) tables.create()
+                    val files = object : HealthCapture.Files {
+                        override fun oversized() = tables.oversized()
+                        override fun oversized(id: ByteArray, size: Long, at: Long) = tables.oversized(id, size, at)
+                        override fun seen(ids: List<ByteArray>, at: Long) = tables.seen(ids, at)
+                        override fun save(id: ByteArray, crc: Long, data: ByteArray, complete: Boolean, at: Long) = tables.save(id, crc, data, complete, at)
+                    }
+                    val sent = ArrayList<String>()
+                    val capture = HealthCapture(files, { cmd, _ -> sent.add(HealthCapture.hex(cmd)) }, WatchTimer { _, _ -> {} }, {}, { 123L })
+                    repeat(2) { pass ->
+                        val done = capture.sync()
+                        capture.onList(1, ByteArray(0))
+                        capture.onList(2, sample.copyOf(7))
+                        if (attempt == 0 && pass == 0) {
+                            val data = sample.copyOf(7) + ByteArray(HealthCapture.MAX_FILE_BYTES - 6)
+                            fun chunk(index: Int, body: ByteArray) = byteArrayOf(2, 0, index.toByte(), 0) + body
+                            capture.onChunk(chunk(1, data.copyOfRange(0, 3)))
+                            capture.onChunk(chunk(2, data.copyOfRange(3, data.size)))
+                        }
+                        eq(done.get().getInt("completed"), 1, "oversized file counts once on pass $attempt/$pass")
+                        eq(done.get().getJSONArray("skipped").getString(0), "1 health file on the watch is too large to fetch and was left there", "one oversize warning survives database reopen")
+                    }
+                    eq(sent.count { it.startsWith("08081003") }, if (attempt == 0) 1 else 0, "oversized file is not requested after another sync or restart")
+                    eq(sent.any { it.startsWith("08081005") }, false, "oversized file is never acknowledged")
+                    val record = org.json.JSONObject(tables.setting("oversized_files")!!).getJSONObject(sampleId)
+                    eq(record.getLong("size"), HealthCapture.MAX_FILE_BYTES + 1L, "oversized record keeps the arriving file's observed size")
+                    eq(record.getLong("seen_at"), 123L, "oversized record keeps its observation time")
+                } finally {
+                    sql.conn.close()
+                }
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
     }
 
     /**
@@ -141,6 +222,29 @@ object HealthTablesTest {
             listOf("SEARCH health_files USING COVERING INDEX health_files_versions (id_hex=?)"),
             "seen() finds the newest complete version in the index",
         )
+        fun plan(q: String) = sql.rows("EXPLAIN QUERY PLAN $q").map { it.substringAfterLast("|") }
+        eq(plan("SELECT DISTINCT date FROM health_minutes WHERE file_rank>=0 AND date BETWEEN 'a' AND 'b'"),
+            listOf("SEARCH health_minutes USING COVERING INDEX health_minutes_date (date>? AND date<?)"), "watch days of minutes come from the index alone")
+        for (t in listOf("health_minutes", "health_sleep", "health_manual", "health_workouts")) {
+            eq(plan("SELECT * FROM $t WHERE +file_rank=-1 AND date BETWEEN 'a' AND 'b'").single().contains("USING INDEX ${t}_date (date>? AND date<?)"), true,
+                "imported rows of $t are found by day, not by walking every imported row")
+        }
+        eq(plan("SELECT * FROM health_daily WHERE +file_rank=-1 AND date BETWEEN 'a' AND 'b'").single().contains("(date>? AND date<?)"), true,
+            "imported daily rows are found by day")
+    }
+
+    private fun sleepDetailsRoundTrip() {
+        val store = SqlHealth()
+        val row = SleepRow(1000, 4600, -18000, true, 88, 45, 15, 20, 10, 15,
+            listOf(SleepStageRow(1000, "light", 20)), 2, nap = true, wakeCount = 2,
+            signals = listOf(SleepSignal(1060, "heart_rate", 59.0), SleepSignal(1120, "spo2", 98.0), SleepSignal(1180, "snore", 34.0)),
+            respirationPackets = listOf(SleepPacket(1234567890000, 10, "010203")), efficiency = 90,
+            latencySeconds = 600, inBedSeconds = 4200, intoBedTime = 400, leaveBedTime = 4600)
+        store.tables.replace(sampleId, IngestMark(sampleCrc, HealthIngest.PARSER_VERSION, 1), HealthRows(sleep = listOf(row)), IngestOutcome("parsed", null), 1)
+        eq(store.tables.sleepSessions(row.date, row.date, 10), listOf(row), "sleep samples, nap, breathing metadata and undecoded packets survive SQLite round trip")
+        store.sql.exec("UPDATE health_sleep SET signals='invalid JSON',respiration_packets='invalid JSON'")
+        eq(store.tables.sleepSessions(row.date, row.date, 10, includeSignals = false),
+            listOf(row.copy(signals = emptyList(), respirationPackets = emptyList())), "range reads never parse assist JSON")
     }
 
     /** A new sleep file rewrites only the rows whose win flag changes. */
