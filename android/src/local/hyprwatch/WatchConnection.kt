@@ -35,6 +35,7 @@ class WatchConnection(private val context: Context, features: Features, private 
         if (reconnect.connected()) {
             state = "connected"
             handshake?.complete(null)
+            onAuthenticated?.invoke()
         } else {
             handshake?.complete(null)
             val seen = socket
@@ -58,6 +59,9 @@ class WatchConnection(private val context: Context, features: Features, private 
     @Volatile private var framesReceived = 0
     @Volatile private var sessionConfig = ""
     private lateinit var crypto: WatchCrypto
+
+    /** Runs after the link accepts reminder commands; must not block the reader. */
+    var onAuthenticated: (() -> Unit)? = null
 
     // Last, once every field a feature callback can reach is set: [session] reads [auth].
     init {
