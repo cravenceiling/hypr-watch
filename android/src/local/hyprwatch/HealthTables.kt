@@ -577,6 +577,10 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val SLICE = 1024 * 1024
         private const val CRC_MASK = 0xffffffffL
         private const val INGEST_SEQ = "ingest_seq"
+        // HealthIngest.pending()'s rules: no mark, another version count, or another parser version.
+        private const val PENDING_IDS =
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
         private val DERIVED = listOf("health_minutes", "health_daily", "health_sleep", "health_manual", "health_workouts")
         private const val SLEEP_COLUMNS =
             "bed_time,wakeup_time,tz_offset,finished,breathing_quality,total_minutes,deep_minutes,light_minutes,rem_minutes,awake_minutes,source,stages," +
@@ -584,11 +588,6 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private val SLEEP_ADDITIONS = listOf("nap INTEGER NOT NULL DEFAULT 0", "wake_count INTEGER", "signals TEXT NOT NULL DEFAULT '[]'",
             "respiration_packets TEXT NOT NULL DEFAULT '[]'", "efficiency INTEGER", "latency_seconds INTEGER", "in_bed_seconds INTEGER",
             "into_bed_time INTEGER", "leave_bed_time INTEGER")
-
-        // HealthIngest.pending()'s rules: no mark, another version count, or another parser version.
-        private const val PENDING_IDS =
-            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
-                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
 
         // Covers versions() and seen(), which would otherwise read past each row's raw BLOB.
         private const val MINUTES_DATE_INDEX = "CREATE INDEX health_minutes_date ON health_minutes(date,file_rank)"
