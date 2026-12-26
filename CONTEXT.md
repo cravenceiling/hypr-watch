@@ -233,6 +233,11 @@ bridge-owned tasks. Changes to those identity fields pause mutation.
 Completion is the supported exception: unchanged identity text/source/mode,
 completed status and a monotonic timestamp must survive a second read. Two
 authoritative reads confirm disappearance, including an empty final list.
+No watch push is known for a task changed on the wrist, so the cycle runs
+every 15 seconds while the screen is on, a change is under way, or an API
+caller asked within the last minute; otherwise it reads only every 5 minutes.
+Screen on, and a notes read over the API, read the list first (the API waits
+up to 5 seconds) when the last read is older than 15 seconds.
 
 UI saves use an optional revision precondition to avoid overwriting a note
 changed on another device. All full note data remains in the SQLite notes

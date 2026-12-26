@@ -58,6 +58,7 @@ kotlinc -jvm-target 17 -Werror -d "$root/build/tests/backup" "$src/Backup.kt" "$
 "$jdk/bin/java" -cp "$root/build/tests/backup:$kotlin_stdlib" local.hyprwatch.BackupTest
 # Host stubs replace NotesStore and WatchConnection; NotesSync and SyncGuards are the real sources.
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/host-tests" "$root"/tests/host/local/hyprwatch/*.kt "$src/NotesSync.kt" "$src/SyncGuards.kt" "$src/WatchSync.kt"
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesIdleTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.SyncTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesBatchTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.WatchSyncTest

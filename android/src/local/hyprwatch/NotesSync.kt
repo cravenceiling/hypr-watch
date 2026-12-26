@@ -5,11 +5,27 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** Reconciles one owned watch mutation per cycle; intent survives a lost acknowledgement. */
 class NotesSync(private val notes: NotesStore, private val watch: WatchConnection) {
     private val worker = Executors.newSingleThreadScheduledExecutor()
+
+    // No watch push is known for a task changed on the wrist, so only a read sees it. While nobody can
+    // look (screen off, no API caller lately, no change under way), one read every 5 minutes is enough.
+    @Volatile
+    private var screenOn = true
+
+    @Volatile
+    private var settled = true
+
+    @Volatile
+    private var readAt = System.nanoTime() - BACKSTOP
+
+    @Volatile
+    private var askedAt = System.nanoTime() - ASKED
 
     @Volatile
     private var requested = false
@@ -19,10 +35,29 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         worker.scheduleWithFixedDelay({ run() }, 3, 15, TimeUnit.SECONDS)
     }
 
+    /** Screen on: the 15 s poll again, with a read at once when the last one is older. */
+    fun screen(on: Boolean) {
+        screenOn = on
+        if (on && System.nanoTime() - readAt >= FRESH) request()
+    }
+
+    /** Before an API answer from the notes table: a list older than 15 s is read first, waiting up to 5 s for it. */
+    fun fresh() {
+        askedAt = System.nanoTime()
+        if (System.nanoTime() - readAt < FRESH) return
+        try {
+            // Checked again on the worker: a screen-on read queued just before may already have read.
+            worker.submit(Runnable { if (System.nanoTime() - readAt >= FRESH) run(asked = true) }).get(5, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            // A slow link or a running batch: answers from the table, as before.
+        } catch (e: RejectedExecutionException) {
+        }
+    }
+
     fun request() {
         if (!requested) {
             requested = true
-            worker.submit(Runnable { run() })
+            worker.submit(Runnable { run(asked = true) })
         }
     }
 
@@ -74,8 +109,11 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         return if (value == null) JSONObject().put("state", "idle") else JSONObject(value)
     }
 
-    private fun run() {
+    /** [asked]: a request or an API read, never skipped; the timer's own cycles are, while nobody can look. */
+    private fun run(asked: Boolean = false) {
         requested = false
+        val now = System.nanoTime()
+        if (!asked && !screenOn && settled && now - askedAt >= ASKED && now - readAt < BACKSTOP) return
         try {
             if ("connected" != watch.status().getString("state")) return
             if (nextReadAt - System.nanoTime() > 0) return
@@ -84,7 +122,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                     recoverProbe()
                     return
                 }
-                if ("true" == notes.meta("silent_notes_supported")) cycle()
+                if ("true" == notes.meta("silent_notes_supported")) settled = cycle()
             }
         } catch (e: Exception) {
             try {
@@ -97,6 +135,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
 
     private fun cycle(): Boolean {
         val snapshot = watch.reminders()
+        readAt = System.nanoTime()
         val items = snapshot.getJSONArray("items")
         notes.meta("last_watch_snapshot", snapshot.toString())
         val pending = notes.meta("pending_write")
@@ -348,6 +387,10 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     }
 
     companion object {
+        private val FRESH = TimeUnit.SECONDS.toNanos(15)
+        private val ASKED = TimeUnit.MINUTES.toNanos(1)
+        private val BACKSTOP = TimeUnit.MINUTES.toNanos(5)
+
         @JvmStatic
         fun identity(r: JSONObject): JSONObject =
             JSONObject()
