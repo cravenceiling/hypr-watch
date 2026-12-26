@@ -25,7 +25,7 @@ export async function lanRequest(endpoint:Endpoint,options:{path:string;method?:
       if (settled) return;settled=true;clearTimeout(timer);socket.destroy();
       reject(error instanceof LanError?error:new LanError(error instanceof Error?error.message:String(error),written?'request':'connect',written,error));
     };
-    const timer=setTimeout(()=>fail(new Error('Phone connection timed out.')),options.connectTimeout??5000);
+    const timer=setTimeout(()=>fail(Object.assign(new Error('Phone connection timed out.'),{code:'ETIMEDOUT'})),options.connectTimeout??5000);
     socket.on('error',fail);
     socket.once('secureConnect',()=>{void (async()=>{
       const spki=spkiHash(socket);
