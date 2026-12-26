@@ -1,5 +1,6 @@
 package local.hyprwatch
 
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -133,6 +134,21 @@ object Http {
             pos += n
         }
         return body
+    }
+
+    /** GET /api/notes: 304 when [list] finds the If-None-Match tag current, else 200 with the notes and tag, or the error from [outcome]. */
+    fun notes(head: Head, input: InputStream, out: OutputStream, list: (ifNoneMatch: String?) -> Pair<String, JSONArray?>) {
+        body(head, input)
+        var etag: String? = null
+        var unchanged = false
+        val (code, result) = outcome {
+            val (tag, notes) = list(head.headers["if-none-match"])
+            etag = tag
+            unchanged = notes == null
+            JSONObject().put("notes", notes)
+        }
+        if (code == 200 && unchanged) respond(out, 304, null, ByteArray(0), etag)
+        else respond(out, code, "application/json", result.toString().toByteArray(Charsets.UTF_8), etag)
     }
 
     fun json(out: OutputStream, status: Int, body: String) = respond(out, status, "application/json", body.toByteArray(Charsets.UTF_8))

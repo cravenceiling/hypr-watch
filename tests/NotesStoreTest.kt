@@ -2,6 +2,7 @@ package local.hyprwatch
 
 import android.content.Context
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 /** Compiles the production NotesStore against a JDBC-backed Android database contract. */
@@ -25,6 +26,15 @@ object NotesStoreTest {
             check(same.startsWith("HTTP/1.1 304 Not Modified\r\n"))
             check(same.substringAfter("\r\n\r\n") == "")
             check(!same.contains("Content-Length:") && !same.contains("Content-Type:"))
+            check(same.contains("\r\nETag: $tag\r\n"))
+            check(exchange(store, "W/$tag").startsWith("HTTP/1.1 304 Not Modified\r\n"))
+            check(exchange(store, "\"stale\"").startsWith("HTTP/1.1 200 OK\r\n"))
+            try {
+                exchange(store, tag, mapOf("transfer-encoding" to "chunked"))
+                error("Expected a chunked request to be refused")
+            } catch (e: Http.Failure) {
+                check(e.status == 411)
+            }
             check(store.list("W/$tag").second == null)
             check(store.list("\"other\", $tag").second == null)
             check(store.list("*").second == null)
@@ -61,15 +71,22 @@ object NotesStoreTest {
             store.save(null, JSONObject().put("title", "Later"))
             check(snapshot.second!!.length() == 0 && store.list(snapshot.first).second!!.length() == 1)
             NotesStore(Context()).use { restarted -> check(restarted.list(null).first != emptyTag) }
+            val current = store.list(null).first
+            store.close()
+            val failed = exchange(store, "\"stale\"")
+            check(failed.startsWith("HTTP/1.1 503 Error\r\n"))
+            check(!failed.contains("ETag:"))
+            check(JSONObject(failed.substringAfter("\r\n\r\n")).getString("error") == "Notes database is closed")
+            check(exchange(store, current).startsWith("HTTP/1.1 304 Not Modified\r\n"))
         }
-        println("Notes store: count, 200/304/200, all note writes and restart passed")
+        println("Notes store: count, 200/304/200 route, 411 and 503 errors, all note writes and restart passed")
     }
 
-    private fun exchange(store: NotesStore, validator: String?): String {
-        val (etag, list) = store.list(validator)
+    /** Runs the production GET /api/notes route; [validator] goes in If-None-Match. */
+    private fun exchange(store: NotesStore, validator: String?, headers: Map<String, String> = emptyMap()): String {
+        val head = Http.Head("GET", "/api/notes", if (validator == null) headers else headers + ("if-none-match" to validator))
         val out = ByteArrayOutputStream()
-        if (list == null) Http.respond(out, 304, null, ByteArray(0), etag)
-        else Http.respond(out, 200, "application/json", JSONObject().put("notes", list).toString().toByteArray(Charsets.UTF_8), etag)
+        Http.notes(head, ByteArrayInputStream(ByteArray(0)), out, store::list)
         return out.toString(Charsets.UTF_8.name())
     }
 }

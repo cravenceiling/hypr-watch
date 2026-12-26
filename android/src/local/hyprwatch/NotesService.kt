@@ -397,17 +397,7 @@ class NotesService : Service() {
             return
         }
         if (method == "GET" && path == "/api/notes") {
-            Http.body(head, input)
-            var etag: String? = null
-            var unchanged = false
-            val (code, result) = Http.outcome {
-                val (tag, list) = notes.list(head.headers["if-none-match"])
-                etag = tag
-                unchanged = list == null
-                JSONObject().put("notes", list)
-            }
-            if (code == 200 && unchanged) Http.respond(out, 304, null, ByteArray(0), etag)
-            else Http.respond(out, code, "application/json", result.toString().toByteArray(Charsets.UTF_8), if (code == 200) etag else null)
+            Http.notes(head, input, out, notes::list)
             return
         }
         Http.answer(head, input, out) { request, raw -> route(method, path, request, raw) }
