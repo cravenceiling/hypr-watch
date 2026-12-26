@@ -51,9 +51,15 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
     }
 
     @Synchronized
-    fun list(): JSONArray {
+    fun list(): JSONArray = rows("")
+
+    /** The notes a sync cycle acts on, in list() order: linked to a watch reminder, or wanted on the watch. */
+    @Synchronized
+    fun listSyncable(): JSONArray = rows("WHERE watch_id IS NOT NULL OR (watch_enabled<>0 AND done=0) ")
+
+    private fun rows(where: String): JSONArray {
         val a = JSONArray()
-        readableDatabase.rawQuery("SELECT * FROM notes ORDER BY done,updated_at DESC", null).use { c ->
+        readableDatabase.rawQuery("SELECT * FROM notes ${where}ORDER BY done,updated_at DESC", null).use { c ->
             while (c.moveToNext()) {
                 a.put(row(c))
             }

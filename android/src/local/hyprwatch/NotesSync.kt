@@ -15,6 +15,10 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     private var requested = false
     private var nextReadAt = 0L
 
+    // An unchanged report is not committed again, so status() takes the time of the latest check from here.
+    @Volatile
+    private var reportedAt = 0L
+
     init {
         worker.scheduleWithFixedDelay({ run() }, 3, 15, TimeUnit.SECONDS)
     }
@@ -39,22 +43,15 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                 } else if ("true" == notes.meta("silent_notes_supported")) {
                     cycle()
                 } else {
-                    val all = notes.list()
-                    for (i in 0 until all.length()) {
-                        val n = all.getJSONObject(i)
-                        if (!n.isNull("watch_id") || n.getBoolean("watch_enabled") && !n.getBoolean("done")) {
-                            throw IOException("Silent reminder mode is not verified on this watch")
-                        }
-                    }
+                    if (notes.listSyncable().length() > 0) throw IOException("Silent reminder mode is not verified on this watch")
                     true
                 }
             }
             if (finished) break
         }
-        val all = notes.list()
+        val all = notes.listSyncable()
         for (i in 0 until all.length()) {
             val n = all.getJSONObject(i)
-            if (n.isNull("watch_id") && (!n.getBoolean("watch_enabled") || n.getBoolean("done"))) continue
             val reason = when (n.getString("watch_state")) {
                 "watch_full" -> "The watch is full. Remove a reminder, then sync again."
                 "needs_watch_title" -> "A note needs a short watch title before it can sync."
@@ -70,8 +67,10 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     }
 
     fun status(): JSONObject {
-        val value = notes.meta("sync_report")
-        return if (value == null) JSONObject().put("state", "idle") else JSONObject(value)
+        val value = notes.meta("sync_report") ?: return JSONObject().put("state", "idle")
+        val report = JSONObject(value)
+        if (reportedAt > report.optLong("at")) report.put("at", reportedAt)
+        return report
     }
 
     private fun run() {
@@ -88,8 +87,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
             }
         } catch (e: Exception) {
             try {
-                val message = rootCause(e).message ?: "Sync interrupted"
-                notes.meta("sync_report", JSONObject().put("state", "error").put("message", message).put("at", System.currentTimeMillis()).toString())
+                report("error", rootCause(e).message ?: "Sync interrupted")
             } catch (ignored: Exception) {
             }
         }
@@ -98,14 +96,14 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     private fun cycle(): Boolean {
         val snapshot = watch.reminders()
         val items = snapshot.getJSONArray("items")
-        notes.meta("last_watch_snapshot", snapshot.toString())
+        snapshot.toString().let { if (it != notes.meta("last_watch_snapshot")) notes.meta("last_watch_snapshot", it) }
         val pending = notes.meta("pending_write")
         if (pending != null) {
             recover(JSONObject(pending), items)
             report("reconciled", "Previous write checked against the watch")
             return false
         }
-        val all = notes.list()
+        val all = notes.listSyncable()
         var active = 0
         var checkingRemoval = false
         for (i in 0 until all.length()) {
@@ -131,7 +129,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                     notes.removeMeta(missing)
                     continue
                 }
-                notes.removeMeta("missing:$nid")
+                if (notes.meta("missing:$nid") != null) notes.removeMeta("missing:$nid")
                 if (!matches(present, fingerprint)) {
                     // Completing a task on this firmware changes its timestamp as well as status.
                     // Accept that one documented transition after a second read; never adopt edits to title/source/mode.
@@ -142,11 +140,11 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                             present = confirmation
                             notes.setWatch(nid, present.getLong("id"), fingerprint.toString(), "completed_on_watch")
                         } else {
-                            notes.setWatch(nid, n.getLong("watch_id"), fingerprint.toString(), "watch_changed")
+                            setWatch(n, n.getLong("watch_id"), fingerprint.toString(), "watch_changed")
                             continue
                         }
                     } else {
-                        notes.setWatch(nid, n.getLong("watch_id"), fingerprint.toString(), "watch_changed")
+                        setWatch(n, n.getLong("watch_id"), fingerprint.toString(), "watch_changed")
                         continue
                     }
                 }
@@ -160,7 +158,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                 }
                 val title = n.getString("watch_title")
                 if (title.isEmpty()) {
-                    notes.setWatch(nid, present.getLong("id"), fingerprint.toString(), "needs_watch_title")
+                    setWatch(n, present.getLong("id"), fingerprint.toString(), "needs_watch_title")
                     continue
                 }
                 if (title != present.getString("title")) {
@@ -170,16 +168,16 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                     )
                     return false
                 }
-                notes.setWatch(nid, present.getLong("id"), fingerprint.toString(), "synced")
+                setWatch(n, present.getLong("id"), fingerprint.toString(), "synced")
             } else if (wanted) {
                 if ("watch_changed" == n.getString("watch_state")) continue
                 if (items.length() >= snapshot.getInt("capacity")) {
-                    notes.setWatch(nid, null, null, "watch_full")
+                    setWatch(n, null, null, "watch_full")
                     continue
                 }
                 val title = n.getString("watch_title")
                 if (title.isEmpty()) {
-                    notes.setWatch(nid, null, null, "needs_watch_title")
+                    setWatch(n, null, null, "needs_watch_title")
                     continue
                 }
                 mutate(JSONObject().put("kind", "create").put("note_id", nid).put("desired", desired(title)), items)
@@ -188,6 +186,14 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         }
         report("up_to_date", "$active active note${if (active == 1) "" else "s"} checked")
         return !checkingRemoval
+    }
+
+    /** Writes only a changed row, so a converged or waiting note does not commit the same values every cycle. */
+    private fun setWatch(n: JSONObject, watchId: Long?, fingerprint: String?, state: String) {
+        val same = state == n.getString("watch_state") &&
+            watchId == (if (n.isNull("watch_id")) null else n.getLong("watch_id")) &&
+            fingerprint == (if (n.isNull("watch_fingerprint")) null else n.getString("watch_fingerprint"))
+        if (!same) notes.setWatch(n.getString("id"), watchId, fingerprint, state)
     }
 
     private fun desired(title: String): JSONObject {
@@ -344,7 +350,12 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     }
 
     private fun report(state: String, message: String) {
-        notes.meta("sync_report", JSONObject().put("state", state).put("message", message).put("at", System.currentTimeMillis()).toString())
+        val at = System.currentTimeMillis()
+        val old = notes.meta("sync_report")?.let { JSONObject(it) }
+        if (old == null || old.getString("state") != state || old.optString("message") != message) {
+            notes.meta("sync_report", JSONObject().put("state", state).put("message", message).put("at", at).toString())
+        }
+        reportedAt = at
     }
 
     companion object {
