@@ -1155,8 +1155,10 @@ function showView(name, options = {}) {
   scheduleNotifPoll();
   syncLiveHeartRate();
   if (name === 'health') {
+    // Only a load renderSync starts here counts; one left from an earlier visit may be stuck.
+    const seq = health.seq;
     renderSync();
-    if (!health.loading) loadHealth();
+    if (health.seq === seq) loadHealth();
   } else if (name === 'sleep') {
     loadSleepNight(history.state.date || isoDate(new Date()));
   } else if (name === 'settings') {

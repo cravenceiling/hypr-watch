@@ -221,6 +221,18 @@ test('each Health navigation loads the six routes once', async () => {
   assert.deepEqual(r.requests, routes);
 });
 
+test('returning to Health starts a new load while an earlier one is still stuck', async () => {
+  const r = rig();
+  r.holdHealth();
+  r.context.view.current = 'notes';
+  r.context.health.data = null;
+  r.context.goToView('health');
+  r.context.goToView('notes');
+  r.context.goToView('health');
+  await new Promise(setImmediate);
+  assert.equal(r.requests.filter((url) => url.startsWith('/api/health/')).length, 12);
+});
+
 test('leaving sleep for Settings skips Health and preserves Back to Notes', () => {
   const r = rig();
   r.context.view.current = 'sleep';
