@@ -396,6 +396,20 @@ class NotesService : Service() {
             if (code == 200) Http.respond(out, 200, "image/png", bytes!!) else Http.json(out, code, error.toString())
             return
         }
+        if (method == "GET" && path == "/api/notes") {
+            Http.body(head, input)
+            var etag: String? = null
+            var unchanged = false
+            val (code, result) = Http.outcome {
+                val (tag, list) = notes.list(head.headers["if-none-match"])
+                etag = tag
+                unchanged = list == null
+                JSONObject().put("notes", list)
+            }
+            if (code == 200 && unchanged) Http.respond(out, 304, null, ByteArray(0), etag)
+            else Http.respond(out, code, "application/json", result.toString().toByteArray(Charsets.UTF_8), if (code == 200) etag else null)
+            return
+        }
         Http.answer(head, input, out) { request, raw -> route(method, path, request, raw) }
     }
 
@@ -406,7 +420,7 @@ class NotesService : Service() {
             val status = JSONObject().put("watch", reconnect.status(watch.status())).put("sync", watchSync.status()).put("notes_sync", sync.status())
             features.status(status)
             return status
-                .put("notes_count", notes.list().length())
+                .put("notes_count", notes.count())
                 .put("watch_title_limit", 20)
                 .put("silent_notes_supported", silent)
                 .put("silent_notes_status", if ("true" == notes.meta("silent_notes_supported")) "Verified on Redmi Watch 5 Active 2.2.105" else "Not verified on this watch")

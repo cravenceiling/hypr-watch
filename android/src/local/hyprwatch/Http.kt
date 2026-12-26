@@ -137,16 +137,18 @@ object Http {
 
     fun json(out: OutputStream, status: Int, body: String) = respond(out, status, "application/json", body.toByteArray(Charsets.UTF_8))
 
-    /** A null type means no content: 204 without Content-Type or Content-Length. */
-    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray) {
+    /** A null type means no content: 204 or 304 without Content-Type or Content-Length. */
+    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray, etag: String? = null) {
         val reason = when (status) {
             200 -> "OK"
             204 -> "No Content"
+            304 -> "Not Modified"
             else -> "Error"
         }
         val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + body.size + "\r\n"
         val headers = "HTTP/1.1 " + status + " " + reason + "\r\n" +
             content +
+            (if (etag == null) "" else "ETag: $etag\r\n") +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n" +

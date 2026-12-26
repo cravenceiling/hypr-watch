@@ -42,6 +42,8 @@ const storage = {
 const state = {
   token: storage.get('sessionStorage', TOKEN_KEY),
   notes: [],
+  notesEtag: '',
+  notesKey: '',
   renderKey: '',
   status: null,
   sync: null,
@@ -94,6 +96,7 @@ async function api(path, method = 'GET', body, options = {}) {
       headers: {
         Authorization: 'Bearer ' + state.token,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.etag ? { 'If-None-Match': options.etag } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       signal: controller ? controller.signal : undefined,
@@ -105,10 +108,18 @@ async function api(path, method = 'GET', body, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+  if (options.notes && response.status === 304) {
+    setReachable(true);
+    return null;
+  }
   let data = {};
   try {
     data = await response.json();
   } catch {
+    if (options.notes && response.ok) {
+      setReachable(false);
+      throw new ApiError(offlineMessage(), 0);
+    }
     /* Non-JSON error bodies fall through to the generic message. */
   }
   setReachable(true);
@@ -120,7 +131,7 @@ async function api(path, method = 'GET', body, options = {}) {
     throw new ApiError(data.error || 'Something went wrong. Try again.', response.status);
   }
   if (method !== 'GET') state.writeSeq++;
-  return data;
+  return options.notes ? { ...data, etag: response.headers.get('ETag') || '' } : data;
 }
 
 function report(error) {
@@ -201,18 +212,25 @@ async function refresh() {
   }
   const seq = ++state.refreshSeq;
   const writes = state.writeSeq;
-  const [list, status] = await Promise.all([api('notes'), api('status')]);
+  const [list, status] = await Promise.all([api('notes', 'GET', undefined, { notes: true, etag: state.notesEtag }), api('status')]);
   // A poll that started before this page's own save can answer after it. Applying that older list
   // would revert the open note, or report a just-created note as deleted. A later refresh renders instead.
   if (seq !== state.refreshSeq || writes !== state.writeSeq) return;
-  state.notes = list.notes;
+  let notesChanged = false;
+  if (list) {
+    state.notes = list.notes;
+    state.notesEtag = list.etag;
+    const key = JSON.stringify(list.notes);
+    notesChanged = key !== state.notesKey;
+    state.notesKey = key;
+  }
   state.status = status;
   state.sync = status.sync;
   state.loaded = true;
   // Repaint only when something visible changed; the minute bucket keeps relative times fresh.
   // List chips also depend on the watch connection and no-alert support.
-  const key = [JSON.stringify(list.notes), status.watch && status.watch.state, status.silent_notes_supported, Math.floor(Date.now() / 60000)].join('|');
-  if (key !== state.renderKey) {
+  const key = [status.watch && status.watch.state, status.silent_notes_supported, Math.floor(Date.now() / 60000)].join('|');
+  if (notesChanged || key !== state.renderKey) {
     state.renderKey = key;
     renderNotes();
   }
