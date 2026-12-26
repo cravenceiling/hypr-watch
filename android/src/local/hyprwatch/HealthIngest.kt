@@ -133,6 +133,9 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
         fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long)
 
         fun forgetIngested()
+
+        /** Builds one chunk of the read totals a schema upgrade left to build; false once none are left. */
+        fun buildPendingMinuteHours(): Boolean = false
     }
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "health-ingest").apply { isDaemon = true } }
@@ -177,6 +180,15 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     fun reingestAll() = submit {
         store.forgetIngested()
         passed(runNow())
+    }
+
+    /**
+     * Builds the totals a schema upgrade left to build, one chunk per task, so passes and syncs queued
+     * meanwhile run between chunks and a file save waits for one chunk at most. A process death resumes
+     * at the next start.
+     */
+    fun buildTotals() {
+        submit { if (!stopped && store.buildPendingMinuteHours()) buildTotals() }
     }
 
     private fun passed(ingested: Int) {

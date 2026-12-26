@@ -234,6 +234,7 @@ object HealthIngestTest {
         kind = ""
         eq(snapshots[1], snapshots[0], "SQLite tables answer every query as the reference does")
         HealthTablesTest.run(::eq)
+        totalsInChunks()
         if (failures > 0) {
             System.err.println("$failures of $checks health ingest checks failed")
             exitProcess(1)
@@ -647,6 +648,38 @@ object HealthIngestTest {
         HealthIngest(rebuilt).runNow { 30 }
         eq(snapshot(rebuilt), snapshot(store), "same as a rebuild")
         ingest.shutdown()
+    }
+
+    /** Each chunk of the totals build is its own task on the ingest thread, so a sync queued during one runs before the next. */
+    private fun totalsInChunks() {
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        val go = java.util.concurrent.Semaphore(0)
+        var left = 3
+        val ingest = HealthIngest(object : HealthIngest.Store {
+            override fun versions() = emptyList<FileVersion>().also { events.add("pass") }
+
+            override fun ingested() = emptyMap<String, IngestMark>()
+
+            override fun raw(idHex: String, crc: Long): ByteArray? = null
+
+            override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {}
+
+            override fun forgetIngested() {}
+
+            override fun buildPendingMinuteHours(): Boolean {
+                go.acquire()
+                events.add("chunk")
+                return --left > 0
+            }
+        })
+        ingest.buildTotals()
+        repeat(3) {
+            val sync = ingest.sync(emptySet())
+            go.release()
+            sync.get()
+        }
+        ingest.shutdown()
+        eq(events, listOf("chunk", "pass", "chunk", "pass", "chunk", "pass"), "syncs run between the chunks of the totals build, which stops when none are left")
     }
 
     private fun syncScope(make: () -> TestHealth) {

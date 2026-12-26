@@ -17,6 +17,7 @@ object HealthTablesTest {
         invalidVersions()
         sleepDetailsRoundTrip()
         minuteHours()
+        randomMinuteWrites()
     }
 
     private fun file(id: HealthFileId, body: ByteArray): ByteArray {
@@ -44,14 +45,27 @@ object HealthTablesTest {
         HealthTables(fresh).create()
         val expected = shape(fresh)
 
-        // Version 9: no hour totals; the upgrade builds them from the minutes already stored.
+        // Version 9: no hour totals; the upgrade leaves them empty, and chunks build them from the minutes already stored.
         val v9 = SqlHealth()
         v9.sql.exec("DROP TABLE health_minute_hours")
-        v9.sql.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps,heart_rate) VALUES (3600,-1,'1970-01-01',0,5,60),(3600,7,'1970-01-01',0,6,70),(90000,-1,'1970-01-02',0,7,80)")
+        v9.sql.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps,heart_rate) VALUES (3600,-1,'1970-01-01',0,5,60),(3600,7,'1970-01-01',0,6,70)," +
+            "(90000,-1,'1970-01-02',0,7,80),(5270400,7,'1970-03-03',0,1,90)")
         v9.tables.upgrade(9)
         eq(shape(v9.sql), expected, "version 9 upgrades to the current schema")
-        eq(HealthApi(v9).route("GET", "/api/health/series?metric=heart_rate&from=1970-01-01&to=1970-01-02&bucket=60")!!.getJSONArray("points").toString(),
-            "[{\"t\":3600,\"value\":70},{\"t\":90000,\"value\":80}]", "the totals hold the minutes stored before, the watch row over the imported one")
+        fun hr() = HealthApi(v9).route("GET", "/api/health/series?metric=heart_rate&from=1970-01-01&to=1970-03-03&bucket=60")!!.getJSONArray("points").toString()
+        val points = "[{\"t\":3600,\"value\":70},{\"t\":90000,\"value\":80},{\"t\":5270400,\"value\":90}]"
+        eq(v9.sql.rows("SELECT count(*) FROM health_minute_hours") to v9.tables.minuteHours("1970-01-01", "1970-03-03"), listOf("0") to null,
+            "the upgrade builds no totals, so reads sum the minutes")
+        eq(hr(), points, "before the build, the series sums the minutes")
+        eq(v9.tables.buildPendingMinuteHours(), true, "the first chunk builds the newest 60 days")
+        eq(v9.tables.minuteHours("1970-01-02", "1970-03-03") to v9.tables.minuteHours("1970-01-03", "1970-03-03")!!.map { it.date },
+            null to listOf("1970-03-03"), "a range is read from the totals only once all of it is built")
+        eq(hr(), points, "a partly built range sums the minutes")
+        eq(listOf(v9.tables.buildPendingMinuteHours(), v9.tables.buildPendingMinuteHours(), v9.tables.buildPendingMinuteHours()), listOf(true, false, false),
+            "the second chunk builds the rest, the third finds nothing left")
+        eq(v9.tables.minuteHours("1970-01-01", "1970-03-03")!!.map { it.date }, listOf("1970-01-01", "1970-01-02", "1970-03-03"), "every day is built")
+        eq(hr(), points, "the totals hold the minutes stored before, the watch row over the imported one")
+        eq(v9.sql.rows("SELECT count(*) FROM settings WHERE key='minute_hours_unbuilt'"), listOf("0"), "a finished build leaves no marker")
 
         // Version 5: no version counts in health_ingest, no index on health_files.
         val v5 = JdbcSql()
@@ -125,7 +139,7 @@ object HealthTablesTest {
         t1.upgrade(1)
         eq(shape(v1), expected, "version 1 upgrades to the current schema")
         eq(v1.rows("SELECT id_hex,crc,size,first_seen,last_seen,complete FROM health_files"), listOf("$sampleId|$sampleCrc|${sample.size}|7|9|0"), "file kept with its CRC")
-        eq(v1.rows("SELECT key FROM settings"), listOf("unlock_sync_minutes"), "made-up profile removed")
+        eq(v1.rows("SELECT key FROM settings ORDER BY key"), listOf("minute_hours_unbuilt", "unlock_sync_minutes"), "made-up profile removed, the totals left to build")
         eq(t1.raw(sampleId, sampleCrc)?.toList(), sample.toList(), "raw bytes intact")
     }
 
@@ -314,6 +328,76 @@ object HealthTablesTest {
         same("files that lost their minutes")
         eq(store.sql.rows("SELECT date,count(*) FROM health_minute_hours GROUP BY date"),
             listOf("2025-12-31|2", "2026-01-01|24", "2026-01-02|3", "2026-01-07|1"), "no totals left for days without minutes")
+        // A keeps only its Jan 1 minutes, so Dec 31 and Jan 2 lose the rows no new row is near.
+        ingest(a, (12..155 step 2).map { minute(day1 - 7200 + it * 600L, 0, it) })
+        same("a re-ingest that loses its first and last days")
+        eq(store.sql.rows("SELECT date,count(*) FROM health_minute_hours GROUP BY date"), listOf("2026-01-01|24", "2026-01-07|1"),
+            "the days the file left have no totals")
+    }
+
+    /**
+     * Seeded random ingests, imports and import deletes over 200 days, at offsets from UTC-10 to
+     * UTC+14 with half and three-quarter hours, with upgrades and chunk builds in between. After
+     * each step the totals path and the minutes path answer /health/days and all four 60-minute
+     * series the same over the whole span, the built days next to the unbuilt ones, and random windows.
+     */
+    private fun randomMinuteWrites() {
+        val rnd = java.util.Random(20261226)
+        val store = SqlHealth()
+        val totals = HealthApi(store)
+        val minutes = HealthApi(object : HealthApi.Source by store.tables {
+            override fun minuteHours(from: String, to: String): List<MinuteHour>? = null
+        })
+        val day = 86_400L
+        val first = 1_767_225_600L - 200 * day
+        val firstDate = LocalDate.of(2025, 6, 15)
+        val hot = List(8) { first + (rnd.nextInt(196) + 2) * day }
+        val offsets = listOf(-36_000, -12_600, -3600, 0, 3600, 19_800, 20_700, 34_200, 50_400)
+        val ids = List(10) { HealthFileId(hot[rnd.nextInt(hot.size)], offsets[rnd.nextInt(offsets.size)] / 900, 3, HealthFileType.ACTIVITY, 0, HealthDetailType.DETAILS) }
+        fun v(lo: Int, n: Int) = if (rnd.nextInt(5) == 0) null else lo + rnd.nextInt(n)
+        // On a 10-minute grid around a hot day, so files and imports often share times.
+        fun rows(tz: () -> Int) = List(rnd.nextInt(80)) {
+            MinuteRow(hot[rnd.nextInt(hot.size)] + (rnd.nextInt(72 * 6) - 36 * 6) * 600L, tz(), v(0, 200), v(0, 9), v(0, 150), v(40, 140), v(85, 16), v(0, 121))
+        }.distinctBy { it.time }
+        var usedTotals = 0
+        var chunks = 0
+        for (step in 0 until 200) {
+            val op = when (val r = rnd.nextInt(100)) {
+                in 0..34 -> ids[rnd.nextInt(ids.size)].let { id ->
+                    store.tables.replace(id.toHex(), IngestMark(1, HealthIngest.PARSER_VERSION, 1), HealthRows(minutes = if (rnd.nextInt(8) == 0) emptyList() else rows { id.tzOffsetSeconds }),
+                        IngestOutcome("parsed", null), 1)
+                    "ingest"
+                }
+                in 35..54 -> {
+                    store.tables.importRows(HealthRows(minutes = rows { offsets[rnd.nextInt(offsets.size)] }), dryRun = r % 7 == 0)
+                    "import"
+                }
+                in 55..64 -> {
+                    val from = LocalDate.ofEpochDay(Math.floorDiv(hot[rnd.nextInt(hot.size)], day) + rnd.nextInt(5) - 2)
+                    store.tables.deleteImported(from.toString(), from.plusDays(rnd.nextInt(4).toLong()).toString(), dryRun = r % 5 == 0)
+                    "delete"
+                }
+                in 65..94 -> {
+                    if (store.tables.buildPendingMinuteHours()) chunks++
+                    "chunk"
+                }
+                else -> {
+                    store.sql.exec("DROP TABLE health_minute_hours")
+                    store.tables.upgrade(9)
+                    "upgrade"
+                }
+            }
+            val unbuilt = store.sql.rows("SELECT value FROM settings WHERE key='minute_hours_unbuilt'").firstOrNull()?.let(LocalDate::parse)?.coerceAtMost(firstDate.plusDays(205))
+            val ranges = listOf(firstDate to firstDate.plusDays(205)) + List(3) { firstDate.plusDays(rnd.nextInt(200).toLong()).let { it to it.plusDays(rnd.nextInt(70).toLong()) } } +
+                listOfNotNull(unbuilt?.let { it.plusDays(1) to it.plusDays(30) }, unbuilt?.let { it.minusDays(1) to it.plusDays(1) })
+            for ((from, to) in ranges) {
+                if (store.tables.minuteHours(from.toString(), to.toString()) != null) usedTotals++
+                val paths = listOf("/api/health/days?from=$from&to=$to") +
+                    listOf("steps", "heart_rate", "spo2", "stress").map { "/api/health/series?metric=$it&from=$from&to=$to&bucket=60" }
+                for (path in paths) eq(totals.route("GET", path).toString(), minutes.route("GET", path).toString(), "random step $step ($op): $path")
+            }
+        }
+        eq(listOf(chunks > 10, usedTotals > 400), listOf(true, true), "the random steps build in chunks and read the totals often (chunks $chunks, totals reads $usedTotals)")
     }
 
     private fun sleepDetailsRoundTrip() {
