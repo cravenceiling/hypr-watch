@@ -290,6 +290,17 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             out
         }
 
+    override fun pendingIds(parserVersion: Int): Set<String> =
+        sql.query(
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?",
+            listOf(parserVersion.toString()),
+        ) { c ->
+            val out = HashSet<String>()
+            while (c.next()) out.add(c.string(0))
+            out
+        }
+
     override fun raw(idHex: String, crc: Long): ByteArray? {
         val size = sql.query("SELECT size FROM health_files WHERE id_hex=? AND crc=?", listOf(idHex, crc.toString())) { c -> if (c.next()) c.long(0) else null }
             ?: return null

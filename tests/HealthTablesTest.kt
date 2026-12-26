@@ -11,6 +11,7 @@ object HealthTablesTest {
         migrations()
         durability()
         oversizedPersistence()
+        pendingIds()
         plans()
         sleepUpdates()
         invalidVersions()
@@ -208,7 +209,58 @@ object HealthTablesTest {
         eq(List(versions.length()) { versions.getJSONObject(it).getString("crc32") }, listOf("5643ef8a", "15643ef8a"), "listed by key")
     }
 
-    /** /api/status runs versions() on every poll; it and seen() must not touch the rows behind the raw BLOBs. */
+    private fun pendingIds() {
+        val sql = JdbcSql()
+        val tables = HealthTables(sql)
+        tables.create()
+        eq(tables.pendingIds(4), emptySet<String>(), "an empty database has no pending files")
+        sql.exec(
+            "INSERT INTO health_files(id_hex,crc,size,raw,first_seen,last_seen,complete) VALUES " +
+                "('01000000000301',1,1,x'00',100,100,0)," +
+                "('01000000000301',2,1,x'01',200,200,1)," +
+                "('02000000000301',3,1,x'00',100,100,0)," +
+                "('03000000000301',4,1,x'00',300,300,0)," +
+                "('03000000000301',5,1,x'01',150,150,0)," +
+                "('03000000000301',6,1,x'02',300,300,1)," +
+                "('04000000000301',7,1,x'00',100,100,1)," +
+                "('05000000000301',8,1,x'00',100,100,0)," +
+                "('06000000000301',9,1,x'00',100,100,1)," +
+                "('07000000000301',10,1,x'00',100,100,0)," +
+                "('08000000000301',11,1,x'00',100,100,0)," +
+                "('09000000000301',12,1,x'00',100,100,0)",
+        )
+        sql.exec(
+            "INSERT INTO health_ingest(id_hex,crc,parser_version,status,ingested_at,versions) VALUES " +
+                "('02000000000301',99,4,'parsed',1,1)," +
+                "('03000000000301',4,4,'invalid',1,2)," +
+                "('04000000000301',7,3,'parsed',1,1)," +
+                "('05000000000301',8,4,'unsupported',1,1)," +
+                "('06000000000301',9,4,'invalid',1,1)," +
+                "('07000000000301',10,4,'parsed',1,2)," +
+                "('08000000000301',11,5,'parsed',1,1)," +
+                "('0a000000000301',13,3,'parsed',1,1)",
+        )
+        tables.oversized(HealthFileId.fromHex("09000000000301")!!.toBytes(), HealthCapture.MAX_FILE_BYTES + 1L, 1)
+        tables.oversized(HealthFileId.fromHex("0b000000000301")!!.toBytes(), HealthCapture.MAX_FILE_BYTES + 1L, 1)
+        tables.importRows(HealthRows(minutes = listOf(MinuteRow(60, 0, 5, null, null, null, null, null))), false)
+        val expected = setOf("01000000000301", "03000000000301", "04000000000301", "07000000000301", "08000000000301", "09000000000301")
+        eq(tables.pendingIds(4), expected,
+            "new, grown, old-parser and mismatched-count files wait, even with no derived rows or an oversized newer version")
+        eq(tables.pendingIds(4), HealthIngest.pending(tables.versions(), tables.ingested(), 4).map { it[0].idHex }.toSet(),
+            "SQL matches the reference despite clock rollback, tied timestamps, different CRC, parse outcomes, imports and orphan marks")
+        val ingest = HealthIngest(tables)
+        try {
+            eq(ingest.status().getInt("pending"), 6, "status counts the pending SQL set")
+        } finally { ingest.shutdown() }
+        val bumped = (1..9).map { "%02x000000000301".format(it) }.toSet() - "08000000000301"
+        eq(tables.pendingIds(5), bumped, "a parser change makes every other stored file pending")
+        eq(tables.pendingIds(5), HealthIngest.pending(tables.versions(), tables.ingested(), 5).map { it[0].idHex }.toSet(),
+            "SQL matches the reference at another parser version")
+        tables.forgetIngested()
+        eq(tables.pendingIds(4), (1..9).map { "%02x000000000301".format(it) }.toSet(), "forgetting marks leaves every stored id pending")
+    }
+
+    /** Version reads and seen() must not touch the rows behind the raw BLOBs. */
     private fun plans() {
         val sql = JdbcSql()
         HealthTables(sql).create()
