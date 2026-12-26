@@ -68,4 +68,4 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root
 "$jdk/bin/java" -cp "$root/build/tests/agents:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.AgentsTest "$root/tests/agent-pairing-vectors.json"
 
 (cd "$root/plugin" && node --test test/*.test.ts)
-node --test "$root/tests/ui-sync.test.cjs"
+node --test "$root/tests/ui-sync.test.cjs" "$root/tests/ui-notes-list.test.cjs"
