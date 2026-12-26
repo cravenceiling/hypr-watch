@@ -12,14 +12,14 @@ const unavailable='Phone API unavailable. Open Hypr Watch and run hypr-watch usb
 async function fixture(t:TestContext) {
   const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),bin=join(dir,'bin'),state=join(dir,'hypr-watch');
   mkdirSync(bin);mkdirSync(state);
-  const log=join(dir,'adb.log'),ready=join(dir,'forwarded'),fail=join(dir,'fail'),token=join(dir,'token');
+  const log=join(dir,'adb.log'),ready=join(dir,'forwarded'),fail=join(dir,'fail'),token=join(dir,'token'),taken=join(dir,'taken');
   writeFileSync(token,'test-only-token-that-is-at-least-32-characters');
   writeFileSync(join(bin,'adb'),`#!${process.execPath}
 const fs=require('node:fs'),path=require('node:path'),dir=path.dirname(path.dirname(process.argv[1]));
 const args=process.argv.slice(2);
 fs.appendFileSync(path.join(dir,'adb.log'),JSON.stringify({args,serial:process.env.ANDROID_SERIAL??null})+'\\n');
 if(fs.existsSync(path.join(dir,'fail')))process.exit(1);
-if(args[0]==='forward')fs.writeFileSync(path.join(dir,'forwarded'),'ready');
+if(args[0]==='forward'){fs.writeFileSync(path.join(dir,'forwarded'),'ready');fs.rmSync(path.join(dir,'taken'),{force:true});}
 if(args[0]==='exec-out')process.stdout.write(fs.readFileSync(path.join(dir,'token'),'utf8'));
 if(args[0]==='get-state')process.stdout.write('device');
 `,{mode:0o755});
@@ -34,6 +34,7 @@ if(args[0]==='get-state')process.stdout.write('device');
     if(req.url==='/api/slow') {await new Promise(resolve=>setTimeout(resolve,100));}
     if(req.url==='/api/redirect') {res.writeHead(302,{Location:'/api/status'});res.end();return;}
     res.setHeader('Content-Type','application/json');
+    if(existsSync(taken)) {res.writeHead(401);res.end('{"error":"Connect with your local access token"}');return;}
     if(req.url==='/api/unauthorized') {res.writeHead(401);res.end('{"error":"Wrong phone token"}');return;}
     if(req.url==='/api/error') {res.writeHead(503);res.end('{}');return;}
     if(req.url==='/api/invalid') {res.end('not json');return;}
@@ -51,7 +52,7 @@ if(args[0]==='get-state')process.stdout.write('device');
   saveConnection();
   const client:typeof import('../server/watch_client.ts')=await import(new URL('../server/watch_client.ts',import.meta.url).href+'?test='+sequence++);
   const commands=():{args:string[];serial:string|null}[]=>existsSync(log)?readFileSync(log,'utf8').trim().split('\n').map(line=>JSON.parse(line)):[];
-  return {client,commands,requests,server,port:address.port,ready,fail,token,state,saveConnection};
+  return {client,commands,requests,server,port:address.port,ready,fail,token,taken,state,saveConnection};
 }
 
 test('USB forwards once across 50 calls and preserves request data',async t=>{
@@ -106,14 +107,39 @@ test('a refused connection retries once then retains the existing unavailable er
   assert.equal(f.commands().length,4);
 });
 
-test('HTTP, JSON, redirects and timeout errors do not retry or re-forward',async t=>{
+test('a port taken over by another process is forwarded again on 401 and the same call succeeds',async t=>{
+  const f=await fixture(t);await f.client.usbCall('status');
+  writeFileSync(f.taken,'other phone');
+  assert.deepEqual(await f.client.usbCall('notes','POST',{title:'After takeover'}),{ok:true});
+  assert.equal(f.commands().length,2);
+  assert.deepEqual(f.requests.slice(1),Array.from({length:2},()=>({path:'/api/notes',method:'POST',body:'{"title":"After takeover"}',authorization:'Bearer test-token'})));
+  await f.client.usbCall('status');assert.equal(f.commands().length,2);
+});
+
+test('a persistent 401 forwards and retries once then retains the phone error',async t=>{
   const f=await fixture(t);
   await assert.rejects(f.client.usbCall('unauthorized'),{message:'Wrong phone token'});
+  assert.equal(f.commands().length,2);assert.equal(f.requests.length,2);
+  await assert.rejects(f.client.usbCall('unauthorized'),{message:'Wrong phone token'});
+  assert.equal(f.commands().length,3);assert.equal(f.requests.length,4);
+});
+
+test('a failed forward is not followed by a retry',async t=>{
+  const f=await fixture(t);writeFileSync(f.fail,'fail');writeFileSync(f.taken,'other phone');
+  await assert.rejects(f.client.usbCall('status'),{message:'Connect with your local access token'});
+  assert.equal(f.commands().length,1);assert.equal(f.requests.length,1);
+  f.server.closeAllConnections();await new Promise<void>(resolve=>f.server.close(()=>resolve()));
+  await assert.rejects(f.client.usbCall('status'),{message:unavailable});
+  assert.equal(f.commands().length,2);assert.equal(f.requests.length,1);
+});
+
+test('HTTP, JSON, redirects and timeout errors do not retry or re-forward',async t=>{
+  const f=await fixture(t);
   await assert.rejects(f.client.usbCall('error'),{message:'HTTP 503'});
   await assert.rejects(f.client.usbCall('invalid'),SyntaxError);
   await assert.rejects(f.client.usbCall('array'),{name:'ZodError'});
   await assert.rejects(f.client.usbCall('redirect'),{message:unavailable});
-  assert.equal(f.requests.length,5);
+  assert.equal(f.requests.length,4);
   await assert.rejects(f.client.usbCall('slow','GET',undefined,0.01),{message:unavailable});
   assert.deepEqual(await f.client.usbCall('status'),{ok:true});
   assert.equal(f.commands().length,1);

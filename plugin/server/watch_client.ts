@@ -28,9 +28,10 @@ export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
   const cfg=connection();
   for(let attempt=0;;attempt++) {
     const serial=process.env.ANDROID_SERIAL??'';
+    let retry=attempt===0;
     if(forwardedSerial!==serial) {
       try { execFileSync('adb',['forward','tcp:8766','tcp:8766'],{stdio:'pipe',timeout:5000});forwardedSerial=serial; }
-      catch {forwardedSerial=null;}
+      catch {forwardedSerial=null;retry=false;}
     }
     let response:Response;
     try { response=await fetch(cfg.url+'/api/'+path,{method,body:data==null?undefined:JSON.stringify(data),headers:{Authorization:'Bearer '+cfg.token,'Content-Type':'application/json'},signal:AbortSignal.timeout(timeout*1000),redirect:'error'}); }
@@ -38,10 +39,12 @@ export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
       const code=error instanceof Error && error.cause && typeof error.cause==='object' && 'code' in error.cause?error.cause.code:undefined;
       if(code==='ECONNREFUSED' || code==='ECONNRESET' || code==='UND_ERR_SOCKET') forwardedSerial=null;
       // A lost reply may have applied a write; only a refused connection is safe to retry.
-      if(code==='ECONNREFUSED' && attempt===0) continue;
+      if(code==='ECONNREFUSED' && retry) continue;
       throw new Error('Phone API unavailable. Open Hypr Watch and run hypr-watch usb again.');
     }
     const payload=z.record(z.string(),z.unknown()).parse(await response.json());
+    // Another process may have pointed the port at its own phone. The phone answers 401 before any route runs, so retrying is safe.
+    if(response.status===401 && retry) {forwardedSerial=null;continue;}
     if (!response.ok) throw new Error(typeof payload.error==='string'?payload.error:`HTTP ${response.status}`);
     return payload;
   }
