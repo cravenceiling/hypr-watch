@@ -39,6 +39,7 @@ object HealthConnectExportTest {
         planning()
         exportDates()
         export()
+        dayDigests()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -162,6 +163,77 @@ object HealthConnectExportTest {
         eq(t.ingestSeq() to t.exportDates(3), 4L to listOf("2026-01-03"), "numbers keep growing after the marks are dropped")
     }
 
+    /** A re-ingest of every file (a parser change) sends only the days whose records changed, and what may be missing is sent again. */
+    private fun dayDigests() {
+        val t = SqlHealth().tables
+        val hc = FakeHealthConnect()
+        var now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        // Five days: the two oldest are past the days whose record fingerprints are kept.
+        val days = List(5) { DAY1 + it * 86_400L }
+        fun rows(day: Long, steps: Int, second: Boolean = true) =
+            HealthRows(minutes = listOfNotNull(minute(day + 3600, steps, 20, 70, null), if (second) minute(day + 3660, 12, null, 72, null) else null))
+        fun ingestAll(rowsOf: (Int, Long) -> HealthRows = { _, d -> rows(d, 30) }) {
+            now += 60
+            days.forEachIndexed { i, d -> put(t, id(d, 0), rowsOf(i, d), now) }
+        }
+        fun ids(day: Long) = listOf("steps:${day + 3600}", "distance:${day + 3600}", "steps:${day + 3660}", "heart_rate:${day + 3600}")
+        fun last() = export.status().let { s -> listOf(s.getInt("last_days"), s.getInt("last_written"), s.getInt("last_unchanged"), s.getInt("pending_days")) }
+        ingestAll()
+        export.runNow()
+        eq(hc.take(), days.reversed().flatMap(::ids), "first run: every record of every day")
+
+        ingestAll()
+        export.runNow()
+        eq(hc.take() to hc.deletes, emptyList<String>() to emptyList<String>(), "a re-ingest that changes nothing writes and deletes nothing")
+        eq(last(), listOf(5, 0, 20, 0), "every day counted, unchanged, and done")
+
+        // The oldest day changes: all its records go, as before for a day past the fingerprints.
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else 30) }
+        export.runNow()
+        eq(hc.take(), ids(DAY1), "only the changed day, every record of it")
+        eq(hc.store["steps:${DAY1 + 3600}"]?.second, HcSteps(DAY1 + 3600, DAY1 + 3660, 0, 31), "with its new value")
+        eq(last(), listOf(5, 4, 16, 0), "the other days unchanged")
+        // The newest day changes: within the fingerprinted days only the changed record goes.
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30) }
+        export.runNow()
+        eq(hc.take(), listOf("steps:${days[4] + 3600}"), "a fingerprinted day sends only its changed record")
+
+        // "Export all" sends every record again, and a re-ingest after it nothing.
+        export.runNow(resend = true)
+        eq(hc.take().size, 20, "export all writes every record")
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30) }
+        export.runNow()
+        eq(hc.take(), emptyList<String>(), "and the days match again after it")
+
+        // Steps refused, then allowed again with nothing ingested between: the days past the fingerprints go again, as before.
+        hc.granted = HcType.entries.toSet() - HcType.OXYGEN_SATURATION - HcType.STEPS
+        export.runNow()
+        hc.granted = HcType.entries.toSet() - HcType.OXYGEN_SATURATION
+        export.runNow()
+        eq(hc.take(), ids(days[1]) + ids(DAY1), "a type allowed again sends the days whose records are not fingerprinted")
+
+        // A run that fails after deleting leaves the day unmatched, so the old records coming back are written.
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30, second = i != 4) }
+        hc.failWrites = 1
+        export.runNow()
+        eq(hc.deletes.takeLast(1) to export.status().getInt("pending_days"), listOf("steps:${days[4] + 3660}") to 5, "the record deleted, the write failed, every day still pending")
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30) }
+        export.runNow()
+        eq(hc.take(), listOf("steps:${days[4] + 3660}"), "the deleted record is written again")
+        check("steps:${days[4] + 3660}" in hc.store, "and Health Connect holds it")
+
+        // A restore forgets the digests too, so the new phone gets every day.
+        HealthConnectExport.forgetProgress(t)
+        val fresh = FakeHealthConnect()
+        val again = HealthConnectExport(t, fresh) { now * 1000 }
+        again.shutdown()
+        again.runNow()
+        eq(fresh.take().size, 20, "every record goes to the new phone")
+    }
+
     /** Health Connect's version check, and which files a run finds, when the phone's clock steps. */
     private fun clockSteps() {
         val t = SqlHealth().tables
@@ -212,6 +284,7 @@ object HealthConnectExportTest {
             "the restore keeps enabled and the version, and forgets the rest",
         )
         eq(t.setting("health_connect_sent"), "{}", "and every sent fingerprint")
+        eq(t.setting("health_connect_digests"), "{}", "and every day's digest")
 
         // The new phone's Health Connect holds nothing, and its clock is a minute behind the old phone's.
         val fresh = FakeHealthConnect()
@@ -413,6 +486,6 @@ object HealthConnectExportTest {
         eq(export.status().getString("last_error"), "Allow Hypr Watch to write to Health Connect", "no type allowed")
         export.setEnabled(false)
         eq(runCatching { export.exportNow(false) }.exceptionOrNull()?.message, "Turn on the Health Connect export first", "export now needs the export on")
-        eq(health.sql.rows("SELECT key FROM settings WHERE key LIKE 'health%' ORDER BY key"), listOf("health_connect", "health_connect_sent"), "state lives in two settings")
+        eq(health.sql.rows("SELECT key FROM settings WHERE key LIKE 'health%' ORDER BY key"), listOf("health_connect", "health_connect_digests", "health_connect_sent"), "state lives in three settings")
     }
 }

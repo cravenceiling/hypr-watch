@@ -135,7 +135,10 @@ itself 15 minutes after a failure. Records still running (this minute) wait
 for a later run and keep their day pending, and a batch Health Connect rejects
 is halved until the bad records stand alone and are left out. For the last 3
 days it keeps a CRC-32 per sent record: unchanged records are skipped, and ids
-the day no longer has (a night whose winning record moved) are deleted.
+the day no longer has (a night whose winning record moved) are deleted. For
+every day it keeps a digest of what it sent, so a day that comes back with the
+same records (a re-ingest after a parser change) is skipped whole; "export
+all", a type allowed again and a restore drop the digests.
 HealthConnectWriter builds the framework records and waits for each call; its
 errors never quote values. A call that throws at once counts as a rejected
 record only for IllegalArgumentException; anything else fails the run, which
