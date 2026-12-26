@@ -16,8 +16,8 @@ interface WatchFeature {
 
     /**
      * Called once, before anything else. [FeatureHost.on], [FeatureHost.route] and the other registrations
-     * work only here. Runs on the main thread while health.db may still be upgrading, so it must not read
-     * [FeatureHost.settings]: read them on first use instead.
+     * work only here. Runs on the main thread while health.db may still be upgrading, so [FeatureHost.settings]
+     * throws here: read them on first use instead.
      */
     fun install(host: FeatureHost)
 
@@ -144,13 +144,19 @@ interface SettingsStore {
     fun setting(key: String, value: String)
 }
 
-/** One feature's small JSON settings, stored under its own key prefix. Writes are durable when [put] returns. */
-class FeatureSettings(private val store: SettingsStore, private val prefix: String) {
+/**
+ * One feature's small JSON settings, stored under its own key prefix. Writes are durable when [put]
+ * returns. [using] runs before each read and write.
+ */
+class FeatureSettings(private val store: SettingsStore, private val prefix: String, private val using: () -> Unit) {
     fun get(key: String): JSONObject? = store.setting(prefix + checked(key))?.let(::JSONObject)
 
     fun put(key: String, value: JSONObject) = store.setting(prefix + checked(key), value.toString())
 
-    private fun checked(key: String): String = key.also { require(it.matches(NAME)) { "Invalid setting key" } }
+    private fun checked(key: String): String = key.also {
+        using()
+        require(it.matches(NAME)) { "Invalid setting key" }
+    }
 }
 
 /** The link side of [Features]: WatchSession on a real link, FakeWatch in host tests. */
@@ -215,7 +221,7 @@ class Features(
     private val ackHandlers = ArrayList<() -> Unit>()
     private val slowOperations = Semaphore(2)
     private var port: WatchPort? = null
-    private var installing = false
+    @Volatile private var installing = false
 
     // Bumped by each connect and disconnect, so a submitted task never runs in a later session.
     @Volatile private var session = 0L
@@ -323,7 +329,7 @@ class Features(
 
     private inner class Host(private val f: WatchFeature, private val port: WatchPort) : FeatureHost {
         override val connected: Boolean get() = port.connected
-        override val settings = FeatureSettings(store, "feature.${f.name}.")
+        override val settings = FeatureSettings(store, "feature.${f.name}.") { check(!installing) { "${f.name}: use settings from a hook, handler or route, not in install()" } }
         override val phone: Phone get() = this@Features.phone
 
         override fun on(type: Int, sub: Int, handler: (Map<Int, List<Any>>) -> Unit) {

@@ -13,7 +13,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.util.Base64
@@ -154,7 +156,20 @@ class NotesService : Service() {
             features = Features(list, health, phone) { Log.i("HyprWatch", it) }
             val now = { System.currentTimeMillis() }
             reconnect = WatchReconnect(LinkStore(this), now, WatchReconnect.wakingSchedule(phone, reconnects, now, ::holdAwake), ::reconnectAttempt) { Log.i("HyprWatch", it) }
-            watch = WatchConnection(this, features, reconnect, health::open)
+            watch = WatchConnection(this, features, reconnect) {
+                try {
+                    health.open()
+                } catch (e: Exception) {
+                    // As when a failed open stopped startUp: the next start of the app tries the upgrade again.
+                    Log.e("HyprWatch", "Health database did not open", e)
+                    Handler(Looper.getMainLooper()).post {
+                        if (instance === this) {
+                            stopping = true
+                            stopSelf()
+                        }
+                    }
+                }
+            }
             connects = Connects(reconnect) { n -> watch.connect(n, reconnect::wanted) }
             sync = NotesSync(notes, watch)
             watchSync = WatchSync(

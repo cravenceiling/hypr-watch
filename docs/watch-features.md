@@ -146,9 +146,10 @@ under the name instead, and the other features are unaffected.
 
 `host.settings.get(key)` and `put(key, JSONObject)` store small JSON values in
 the `health.db` settings table under `feature.<name>.<key>`. Keys match
-`[a-z][a-z0-9_]{0,31}`. A write is durable when `put` returns. Never read
-settings in `install`: it runs on the main thread, maybe while `health.db` is
-still upgrading. Read them on first use, from a hook, handler or route.
+`[a-z][a-z0-9_]{0,31}`. A write is durable when `put` returns. `install`
+runs on the main thread, maybe while `health.db` is still upgrading, so `get`
+and `put` throw there. Read settings on first use, from a hook, handler or
+route.
 
 ## Android services
 

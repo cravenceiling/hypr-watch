@@ -94,6 +94,8 @@ thread and the commands thread at service start, never on the main thread:
 features read no settings at install, and connects wait on the commands thread
 for the open. Meanwhile the server answers the page and the notes routes;
 health routes, health import, `/api/status` and a watch connect wait for it.
+A failed open is kept, so the upgrade runs once: every later health.db call
+fails at once with its error, and the service stops, as a failed start did.
 A version is its exact bytes, keyed by its CRC-32, plus n * 2^32
 for the n-th other bytes with the same CRC-32. A version fetched from the past
 list is `complete`.

@@ -24,9 +24,9 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
     // getWritableDatabase() takes this object's lock, which save() holds while waiting for SQLite's
     // write connection. Resolving it per statement inside an ingest transaction would deadlock, so
     // resolve it once and reuse it.
-    @Volatile private var database: SQLiteDatabase? = null
+    private val database = OpenOnce(this) { writableDatabase }
 
-    private fun db(): SQLiteDatabase = database ?: synchronized(this) { database ?: writableDatabase.also { database = it } }
+    private fun db(): SQLiteDatabase = database.get()
 
     // Every method runs inside open(): close() waits for those already running, and later calls
     // throw instead of reopening the database.
