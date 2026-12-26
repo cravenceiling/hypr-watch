@@ -45,8 +45,10 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
     if (mode==='usb') return deps.usb(path,method,data,timeout);
     const paired=deps.pairing();
     if (!paired) { if (mode==='lan') throw new Error('No phone is paired. Run `npx hypr-watch setup` first.');return deps.usb(path,method,data,timeout); }
+    // One reset budget per call, so discovery returning the same resetting address does not wait through it again.
+    const deadline=performance.now()+5000;
     const request=async(record:Pairing)=> {
-      const deadline=performance.now()+5000,key=record.host+':'+record.port;
+      const key=record.host+':'+record.port;
       let queue=lanQueues.get(key);
       if(!queue) {queue={active:0,waiting:[]};lanQueues.set(key,queue);}
       if(queue.active>=2) await new Promise<void>((resolve,reject)=>{
@@ -58,14 +60,19 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
       });
       else queue.active++;
       try {
+        let reset:LanError|undefined;
         for(let attempt=0;;attempt++) {
           try {
-            const result=await deps.lan(record,{path:'/api/'+path,method,data,timeout,pin:paired.spki_sha256_hex,token:paired.token,connectTimeout:attempt?Math.max(1,deadline-performance.now()):undefined});
+            const result=await deps.lan(record,{path:'/api/'+path,method,data,timeout,pin:paired.spki_sha256_hex,token:paired.token,connectTimeout:reset?deadline-performance.now():undefined});
             deps.save({...record,last_success_at:new Date().toISOString()});return result.body;
           } catch(error) {
+            // A retry's connect timeout is only the budget left, so its timeout means the phone stayed busy, not that it went away.
+            if(reset && error instanceof LanError && error.kind==='connect' && errorCode(error)==='ETIMEDOUT') throw reset;
             const gap=Math.min(25*2**attempt,200);
             // A reset means the phone is up but holds this computer's two slots, possibly for another plugin process.
-            if(!(error instanceof LanError) || error.kind!=='connect' || error.requestWritten || errorCode(error)!=='ECONNRESET' || performance.now()+gap>=deadline) throw error;
+            // A retry needs time for a TLS handshake, so a reset with under 250 ms of budget left is final.
+            if(!(error instanceof LanError) || error.kind!=='connect' || error.requestWritten || errorCode(error)!=='ECONNRESET' || performance.now()+gap+250>deadline) throw error;
+            reset=error;
             await new Promise(resolve=>setTimeout(resolve,gap));
           }
         }

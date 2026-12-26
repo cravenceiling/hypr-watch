@@ -169,21 +169,38 @@ test('only resets are retried, with growing gaps, within one five-second budget'
   const gaps=times.slice(1).map((time,i)=>time-times[i]);
   for(const [i,minimum] of [25,50,100,200,200].entries()) assert.ok(gaps[i]>=minimum-2 && gaps[i]<minimum+150,`gaps ${gaps.map(Math.round)} ms`);
   let attempts=0,discoveries=0;
-  const busy=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},discover:async()=>{discoveries++;return [];},lan:async()=>{attempts++;throw connectError('ECONNRESET');}});
+  // Discovery finds the phone at the same address, as when the phone blocks this computer or rejects its route.
+  const busy=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},discover:async()=>{discoveries++;return [{host:paired.host,port:paired.port,phone_id:paired.phone_id,name:'Test phone',pairing:false}];},lan:async()=>{attempts++;throw connectError('ECONNRESET');}});
   const start=performance.now();
   await assert.rejects(busy('status'),error=>error instanceof LanError && error.kind==='connect');
   const elapsed=performance.now()-start;
-  assert.ok(elapsed>=4700 && elapsed<5300,`a phone that keeps resetting fails after ${Math.round(elapsed)} ms`);
-  assert.ok(attempts>=20 && attempts<=28,`${attempts} attempts`);assert.equal(discoveries,1);
-  attempts=0;
-  const late=createCall({mode:()=>'lan',pairing:()=>paired,discover:async()=>[],lan:async(_endpoint,options)=>{
-    attempts++;
-    if(attempts===1) {await delay(4500);throw connectError('ECONNRESET');}
-    assert.ok(options.connectTimeout!==undefined && options.connectTimeout<600);
-    await delay(options.connectTimeout??5000);
-    throw connectError('ETIMEDOUT');
-  }});
-  const lateStart=performance.now();
-  await assert.rejects(late('status'),error=>error instanceof LanError && error.kind==='connect');
-  assert.ok(performance.now()-lateStart<6000);assert.equal(attempts,2);
+  assert.ok(elapsed>=4400 && elapsed<5300,`a phone that keeps resetting fails after ${Math.round(elapsed)} ms`);
+  assert.ok(attempts>=20 && attempts<=29,`${attempts} attempts`);assert.equal(discoveries,1);
+});
+
+test('a reset late in the budget does not retry into a timeout or release queued calls',async()=>{
+  const late={...paired,port:paired.port+1};
+  let release:()=>void=()=>{};
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const started:number[]=[],timeouts:(number|undefined)[]=[];
+  let lateAttempts=0,discoveries=0;
+  const dependencies={mode:()=>'lan',save:()=>{},discover:async()=>{discoveries++;return [];},lan:async(endpoint:{port:number},options:{connectTimeout?:number})=>{
+    if(endpoint.port===late.port) {lateAttempts++;await delay(4850);throw connectError('ECONNRESET');}
+    const index=started.push(performance.now())-1;timeouts.push(options.connectTimeout);
+    if(index===0) {await delay(4000);throw connectError('ECONNRESET');}
+    if(index===1) {await gate;return {body:{held:true},spki:Buffer.alloc(32)};}
+    // The retry's own connect timeout, cut to the budget left.
+    if(index===2) throw connectError('ETIMEDOUT');
+    return {body:{queued:true},spki:Buffer.alloc(32)};
+  }};
+  const call=createCall({...dependencies,pairing:()=>paired}),lateCall=createCall({...dependencies,pairing:()=>late});
+  const lateResult=assert.rejects(lateCall('status'),error=>error instanceof LanError && error.kind==='connect');
+  const first=call('status').catch(error=>error),held=call('status'),queued=call('status');
+  assert.ok(await first instanceof LanError);
+  release();
+  assert.deepEqual(await Promise.all([held,queued]),[{held:true},{queued:true}]);
+  assert.ok(timeouts[2]!==undefined && timeouts[2]>=250 && timeouts[2]<1100,`retry connect timeout ${timeouts[2]} ms`);
+  await lateResult;
+  // The busy retry and the reset left with under 250 ms each reach discovery once; the queued call never does.
+  assert.equal(lateAttempts,1);assert.equal(started.length,4);assert.equal(discoveries,2);
 });
