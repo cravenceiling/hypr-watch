@@ -244,6 +244,13 @@ test('health parsing still rejects malformed rows and reads fresh values on ever
     days=invalid;
     await assert.rejects(tools.health_trend(args),{name:'ZodError'});
   }
+  for(const response of [
+    {days:[],sessions:[{bed_time:'0',wakeup_time:1,tz_offset:0,finished:true}],workouts:[]},
+    {days:[],sessions:[],workouts:[{sport:'run',start:0,end:'1'}]},
+  ]) {
+    const summary=createTools(async()=>response,handoff,()=> '2025-04-01');
+    await assert.rejects(summary.health_period_summary(args),{name:'ZodError'});
+  }
   days=[{date:'2025-01-01',steps:0}];
   assert.deepEqual(await tools.health_trend(args),{
     metric:'steps',unit:'steps',start:'2025-01-01',end:'2025-03-31',days_in_range:90,days_with_data:1,
