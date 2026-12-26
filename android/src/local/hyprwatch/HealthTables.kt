@@ -290,16 +290,16 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             out
         }
 
-    override fun pendingIds(parserVersion: Int): Set<String> =
-        sql.query(
-            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
-                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?",
-            listOf(parserVersion.toString()),
-        ) { c ->
+    /** The ids HealthIngest.pending() would return, for the equivalence test. */
+    fun pendingIds(parserVersion: Int): Set<String> =
+        sql.query(PENDING_IDS, listOf(parserVersion.toString())) { c ->
             val out = HashSet<String>()
             while (c.next()) out.add(c.string(0))
             out
         }
+
+    override fun pendingCount(parserVersion: Int): Int =
+        sql.query("SELECT COUNT(*) FROM ($PENDING_IDS)", listOf(parserVersion.toString())) { c -> c.next(); c.long(0).toInt() }
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         val size = sql.query("SELECT size FROM health_files WHERE id_hex=? AND crc=?", listOf(idHex, crc.toString())) { c -> if (c.next()) c.long(0) else null }
@@ -584,6 +584,11 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private val SLEEP_ADDITIONS = listOf("nap INTEGER NOT NULL DEFAULT 0", "wake_count INTEGER", "signals TEXT NOT NULL DEFAULT '[]'",
             "respiration_packets TEXT NOT NULL DEFAULT '[]'", "efficiency INTEGER", "latency_seconds INTEGER", "in_bed_seconds INTEGER",
             "into_bed_time INTEGER", "leave_bed_time INTEGER")
+
+        // HealthIngest.pending()'s rules: no mark, another version count, or another parser version.
+        private const val PENDING_IDS =
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
 
         // Covers versions() and seen(), which would otherwise read past each row's raw BLOB.
         private const val MINUTES_DATE_INDEX = "CREATE INDEX health_minutes_date ON health_minutes(date,file_rank)"

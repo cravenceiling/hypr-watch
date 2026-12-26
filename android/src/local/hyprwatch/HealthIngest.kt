@@ -127,7 +127,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
 
         fun ingested(): Map<String, IngestMark>
 
-        fun pendingIds(parserVersion: Int): Set<String>
+        fun pendingCount(parserVersion: Int): Int
 
         fun raw(idHex: String, crc: Long): ByteArray?
 
@@ -250,7 +250,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
 
     /** For GET /api/status: files waiting for ingest and the last ingest failure. */
     fun status(): JSONObject =
-        JSONObject().put("pending", store.pendingIds(PARSER_VERSION).size)
+        JSONObject().put("pending", store.pendingCount(PARSER_VERSION))
             .put("running", running)
             .put("last_error", lastError ?: JSONObject.NULL).put("last_error_at", lastErrorAt ?: JSONObject.NULL)
 
