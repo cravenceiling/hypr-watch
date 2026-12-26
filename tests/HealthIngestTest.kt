@@ -126,6 +126,8 @@ class SqlHealth(val sql: JdbcSql = JdbcSql()) : TestHealth {
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = tables.forEachMinute(from, to, block)
 
+    override fun minuteHours(from: String, to: String) = tables.minuteHours(from, to)
+
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = tables.sleepSessions(from, to, limit, includeSignals)
 
     override fun manualSamples(from: String, to: String, limit: Int) = tables.manualSamples(from, to, limit)

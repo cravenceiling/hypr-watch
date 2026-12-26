@@ -122,6 +122,8 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = open { tables.forEachMinute(from, to, block) }
 
+    override fun minuteHours(from: String, to: String): List<MinuteHour>? = open { tables.minuteHours(from, to) }
+
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean): List<SleepRow> = open { tables.sleepSessions(from, to, limit, includeSignals) }
 
     override fun manualSamples(from: String, to: String, limit: Int): List<ManualRow> = open { tables.manualSamples(from, to, limit) }
