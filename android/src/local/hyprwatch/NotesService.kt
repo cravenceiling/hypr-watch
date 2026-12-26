@@ -154,7 +154,7 @@ class NotesService : Service() {
             features = Features(list, health, phone) { Log.i("HyprWatch", it) }
             val now = { System.currentTimeMillis() }
             reconnect = WatchReconnect(LinkStore(this), now, WatchReconnect.wakingSchedule(phone, reconnects, now, ::holdAwake), ::reconnectAttempt) { Log.i("HyprWatch", it) }
-            watch = WatchConnection(this, features, reconnect)
+            watch = WatchConnection(this, features, reconnect, health::open)
             connects = Connects(reconnect) { n -> watch.connect(n, reconnect::wanted) }
             sync = NotesSync(notes, watch)
             watchSync = WatchSync(

@@ -14,7 +14,11 @@ interface WatchFeature {
     /** Its key in /api/status and its settings namespace: lowercase letters, digits and underscores. */
     val name: String
 
-    /** Called once, before anything else. [FeatureHost.on], [FeatureHost.route] and the other registrations work only here. */
+    /**
+     * Called once, before anything else. [FeatureHost.on], [FeatureHost.route] and the other registrations
+     * work only here. Runs on the main thread while health.db may still be upgrading, so it must not read
+     * [FeatureHost.settings]: read them on first use instead.
+     */
     fun install(host: FeatureHost)
 
     /**

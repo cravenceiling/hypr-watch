@@ -57,6 +57,11 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
         }
     }
 
+    /** Opens health.db, upgrading it first if needed, so the calls after it never wait on that. */
+    fun open() {
+        open { db() }
+    }
+
     /** A consistent copy for a backup: holding the gate's write lock keeps every other call out meanwhile. */
     fun snapshot(to: File) {
         gate.writeLock().lock()
