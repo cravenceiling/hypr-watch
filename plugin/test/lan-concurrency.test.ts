@@ -79,6 +79,26 @@ test('six stalled TLS connects share the existing five-second connect bound',asy
   assert.equal(discoveries,6);assert.equal(connections,2);
 });
 
+test('phones have separate queues and a failed request does not cancel queued calls',async()=>{
+  let release:()=>void=()=>{};
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  let started=0;
+  const call=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},lan:async()=>{
+    const index=started++;
+    await gate;
+    if(index===0) throw new LanError('reply lost','request',true);
+    return {body:{ok:true},spki:Buffer.alloc(32)};
+  }});
+  const pending=Promise.allSettled(Array.from({length:6},()=>call('status')));
+  const other=createCall({mode:()=>'lan',pairing:()=>({...paired,phone_id:'D'.repeat(22)}),save:()=>{},lan:async()=>({body:{other:true},spki:Buffer.alloc(32)})});
+  try {assert.deepEqual(await other('status'),{other:true});assert.equal(started,2);}
+  finally {release();}
+  const results=await pending;
+  assert.equal(results[0].status,'rejected');
+  for(const result of results.slice(1)) assert.deepEqual(result,{status:'fulfilled',value:{ok:true}});
+  assert.equal(started,6);
+});
+
 test('only refused or reset connects are retried, within one connect deadline',async()=>{
   for(const code of ['ECONNREFUSED','ECONNRESET','ETIMEDOUT','EHOSTUNREACH']) {
     let attempts=0,discoveries=0;
@@ -97,8 +117,8 @@ test('only refused or reset connects are retried, within one connect deadline',a
   let attempts=0;
   const call=createCall({mode:()=>'lan',pairing:()=>paired,discover:async()=>[],lan:async(_endpoint,options)=>{
     attempts++;
-    if(attempts===1) {await delay(4900);throw new LanError('reset','connect',false,Object.assign(new Error('reset'),{code:'ECONNRESET'}));}
-    assert.ok(options.connectTimeout!==undefined && options.connectTimeout<200);
+    if(attempts===1) {await delay(4500);throw new LanError('reset','connect',false,Object.assign(new Error('reset'),{code:'ECONNRESET'}));}
+    assert.ok(options.connectTimeout!==undefined && options.connectTimeout<600);
     await delay(options.connectTimeout??5000);
     throw new LanError('timeout','connect',false);
   }});
