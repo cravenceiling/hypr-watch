@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { pair,normaliseCode,pairingKey,pairingProof } from '../server/pairing.ts';
-import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR } from '../server/lan.ts';
+import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR,DAMAGED_ERROR } from '../server/lan.ts';
 import { createCall } from '../server/watch_client.ts';
 import { savePairing,readPairing,unpair,stateDir } from '../server/state.ts';
 import type { Pairing } from '../server/state.ts';
@@ -67,7 +67,7 @@ test('LAN requests decode gzip and keep plain responses and decoded limits',asyn
     await assert.rejects(lanRequest(phone.endpoint,{path:'/gzip',maxResponseBytes:4096}),/Phone response is too large/);
     await assert.rejects(lanRequest(phone.endpoint,{path:'/error'}),error=>error instanceof LanError && error.kind==='request' && error.message==='Try again later');
     await assert.rejects(lanRequest(phone.endpoint,{path:'/revoked'}),error=>error instanceof LanError && error.kind==='revoked');
-    for(const path of ['/truncated','/corrupt']) await assert.rejects(lanRequest(phone.endpoint,{path}),error=>error instanceof LanError && error.kind==='request');
+    for(const path of ['/truncated','/corrupt']) await assert.rejects(lanRequest(phone.endpoint,{path}),error=>error instanceof LanError && error.kind==='request' && error.message===DAMAGED_ERROR);
   } finally {await phone.close();rmSync(dir,{recursive:true,force:true});}
 });
 

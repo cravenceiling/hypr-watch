@@ -126,6 +126,16 @@ object HttpTest {
                 if (accept == null || size < 65_536) check(response.substringAfter("\r\n\r\n") == body, "Small and loopback bodies stay unchanged")
             }
         }
+        // Bytes gzip can't shrink, and a large error reply, go out plain.
+        val random = ByteArray(64 * 1024).also { java.util.Random(7).nextBytes(it) }
+        for ((status, body) in listOf(200 to random, 503 to expected)) {
+            val out = ByteArrayOutputStream()
+            Http.respond(out, status, "application/json", body, "gzip")
+            val wire = out.toByteArray()
+            val headers = wire.toString(Charsets.ISO_8859_1).substringBefore("\r\n\r\n")
+            check(!headers.contains("Content-Encoding:") && headers.contains("\r\nContent-Length: ${body.size}\r\n") &&
+                wire.copyOfRange(headers.length + 4, wire.size).contentEquals(body), "Plain $status reply of ${body.size} bytes")
+        }
         for (type in listOf("application/octet-stream", "font/woff2", "image/png", null)) {
             val out = ByteArrayOutputStream()
             Http.respond(out, if (type == null) 204 else 200, type, if (type == null) ByteArray(0) else expected, "gzip")

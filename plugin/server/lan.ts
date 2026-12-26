@@ -5,6 +5,7 @@ import { createGunzip } from 'node:zlib';
 import { z } from 'zod';
 
 export const IDENTITY_ERROR="This phone's identity changed or someone is intercepting. Run `npx hypr-watch setup` again.";
+export const DAMAGED_ERROR="The phone's reply was cut off or damaged.";
 export const REVOKED_ERROR='This computer was revoked on the phone. Run `npx hypr-watch setup` again.';
 export class LanError extends Error {
   readonly kind:'connect'|'pin'|'revoked'|'request';
@@ -45,7 +46,9 @@ export async function lanRequest(endpoint:Endpoint,options:{path:string;method?:
           size+=chunk.length;
           if(options.maxResponseBytes!==undefined && size>options.maxResponseBytes) {fail(new Error('Phone response is too large.'));decoded.destroy();response.destroy();return;}
           chunks.push(chunk);
-        });response.on('error',fail);decoded.on('error',fail);
+        });response.on('error',fail);
+        // zlib's own text ("incorrect header check") means nothing to the person reading the tool result.
+        if(decoded!==response) decoded.on('error',()=>fail(new Error(DAMAGED_ERROR)));
         decoded.on('end',()=>{
           try {
             if (response.statusCode===401) throw new LanError(REVOKED_ERROR,'revoked',true);

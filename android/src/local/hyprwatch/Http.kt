@@ -147,8 +147,7 @@ object Http {
     /** A null type means no content: 204 without Content-Type or Content-Length. */
     fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray, acceptEncoding: String? = null) {
         val vary = type == "application/json" && acceptEncoding != null
-        var bytes = body
-        var encoding = ""
+        var gzipped: ByteArrayOutputStream? = null
         if (vary && status == 200 && body.size >= 64 * 1024) {
             val codings = acceptEncoding!!.split(',').map {
                 val parts = it.trim().split(';')
@@ -163,10 +162,7 @@ object Http {
                 object : GZIPOutputStream(buffer) {
                     init { def.setLevel(Deflater.BEST_SPEED) }
                 }.use { it.write(body) }
-                if (buffer.size() < body.size) {
-                    bytes = buffer.toByteArray()
-                    encoding = "Content-Encoding: gzip\r\n"
-                }
+                if (buffer.size() < body.size) gzipped = buffer
             }
         }
         val reason = when (status) {
@@ -174,16 +170,16 @@ object Http {
             204 -> "No Content"
             else -> "Error"
         }
-        val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + bytes.size + "\r\n"
+        val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + (gzipped?.size() ?: body.size) + "\r\n"
         val headers = "HTTP/1.1 " + status + " " + reason + "\r\n" +
             content +
-            encoding + (if (vary) "Vary: Accept-Encoding\r\n" else "") +
+            (if (gzipped != null) "Content-Encoding: gzip\r\n" else "") + (if (vary) "Vary: Accept-Encoding\r\n" else "") +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n" +
             "Connection: close\r\n\r\n"
         out.write(headers.toByteArray(Charsets.US_ASCII))
-        out.write(bytes)
+        if (gzipped != null) gzipped.writeTo(out) else out.write(body)
         out.flush()
     }
 
