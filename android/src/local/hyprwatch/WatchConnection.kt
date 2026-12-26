@@ -35,7 +35,12 @@ class WatchConnection(private val context: Context, features: Features, private 
         if (reconnect.connected()) {
             state = "connected"
             handshake?.complete(null)
-            onAuthenticated?.invoke()
+            // On the reader thread: a throw here would fail the link that just came up.
+            try {
+                onAuthenticated?.invoke()
+            } catch (e: Exception) {
+                log("Couldn't start notes sync after connecting: ${e.message ?: e.javaClass.simpleName}")
+            }
         } else {
             handshake?.complete(null)
             val seen = socket
