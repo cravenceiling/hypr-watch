@@ -1133,7 +1133,7 @@ fitEditor();
  */
 const VIEWS = ['notes', 'health', 'settings', 'sleep'];
 const VIEW_PANES = { notes: 'list-pane', health: 'health-view', settings: 'settings-view', sleep: 'sleep-view' };
-const view = { current: 'notes', scroll: {} };
+const view = { current: 'notes', scroll: {}, pending: null };
 
 function viewFromHistory() {
   const name = history.state && history.state.view;
@@ -1156,7 +1156,7 @@ function showView(name, options = {}) {
   syncLiveHeartRate();
   if (name === 'health') {
     renderSync();
-    loadHealth();
+    if (!health.loading) loadHealth();
   } else if (name === 'sleep') {
     loadSleepNight(history.state.date || isoDate(new Date()));
   } else if (name === 'settings') {
@@ -1172,7 +1172,7 @@ function goToView(name) {
   if (view.current === 'sleep' && name === 'health') { history.back(); return; }
   if (view.current === 'sleep' && name === 'notes') { history.go(-2); return; }
   if (view.current === 'sleep' && name === 'settings') {
-    window.addEventListener('popstate', () => goToView(name), { once: true });
+    view.pending = name;
     history.back(); return;
   }
   if (name === view.current) {
@@ -1197,7 +1197,11 @@ $('tabs').addEventListener('click', (event) => {
 // Runs after the sheet's own popstate handler, which closes the sheet first.
 window.addEventListener('popstate', () => {
   if (editor.classList.contains('open')) return;
-  const name = viewFromHistory();
+  const name = view.pending || viewFromHistory();
+  if (view.pending) {
+    history.replaceState({ view: name }, '');
+    view.pending = null;
+  }
   if (name !== view.current) showView(name);
 });
 
