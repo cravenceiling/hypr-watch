@@ -3,6 +3,7 @@ package local.hyprwatch
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
 
 /** Requests refused before routing get a status and a JSON error instead of a closed socket. */
 object HttpTest {
@@ -91,6 +92,49 @@ object HttpTest {
             closed = e.message == "Truncated request"
         }
         check(closed, "A client that sends less than it announced is not answered")
+
+        val text = "\"t\":1767250000,\"value\":72,ñ字".repeat(3000)
+        val result = JSONObject().put("text", text)
+        val expected = result.toString().toByteArray(Charsets.UTF_8)
+        for ((accept, compressed) in listOf(
+            "" to false, "br" to false, "gzip" to true, "br, GZip; q=0.5" to true,
+            "gzip;q=0" to false, "gzip;q=0.000, *;q=1" to false, "*;q=0.5" to true,
+            "*;q=0" to false, "gzip;q=1.001" to false, "gzip;q=-1" to false,
+            "gzip;q=NaN" to false, "gzip;q=bad, *" to false, "xgzip" to false,
+            "gzip;q=0\r\nAccept-Encoding: br" to false,
+        )) {
+            val input = ByteArrayInputStream("GET /api/notes HTTP/1.1\r\nAccept-Encoding: $accept\r\n\r\n".toByteArray())
+            val out = ByteArrayOutputStream()
+            Http.serve(input, out) { head -> Http.answer(head, input, out, compress = true) { _, _ -> result } }
+            val wire = out.toByteArray()
+            val headers = wire.toString(Charsets.ISO_8859_1).substringBefore("\r\n\r\n")
+            val bytes = wire.copyOfRange(headers.length + 4, wire.size)
+            check(headers.startsWith("HTTP/1.1 200 OK\r\n") && headers.contains("\r\nVary: Accept-Encoding"), "Negotiated JSON varies for '$accept'")
+            check(headers.contains("\r\nContent-Encoding: gzip") == compressed, "Negotiated encoding for '$accept'")
+            check(headers.contains("\r\nContent-Length: ${bytes.size}\r\n"), "Encoded byte length for '$accept'")
+            val decoded = if (compressed) GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() } else bytes
+            check(decoded.contentEquals(expected) && JSONObject(decoded.toString(Charsets.UTF_8)).getString("text") == text, "Exact UTF-8 JSON for '$accept'")
+        }
+        for (size in listOf(2, 65_535, 65_536)) {
+            val body = if (size == 2) "{}" else "{\"text\":\"${"a".repeat(size - 11)}\"}"
+            for (accept in listOf(null, "gzip")) {
+                val out = ByteArrayOutputStream()
+                Http.json(out, 200, body, accept)
+                val response = out.toString(Charsets.ISO_8859_1)
+                val headers = response.substringBefore("\r\n\r\n")
+                check(headers.contains("Content-Encoding: gzip") == (accept != null && size >= 65_536), "Threshold $size, negotiation $accept")
+                if (accept == null || size < 65_536) check(response.substringAfter("\r\n\r\n") == body, "Small and loopback bodies stay unchanged")
+            }
+        }
+        for (type in listOf("application/octet-stream", "font/woff2", "image/png", null)) {
+            val out = ByteArrayOutputStream()
+            Http.respond(out, if (type == null) 204 else 200, type, if (type == null) ByteArray(0) else expected, "gzip")
+            val response = out.toString(Charsets.ISO_8859_1)
+            check(!response.contains("Content-Encoding:") && !response.contains("Vary:"), "Binary and empty responses stay unchanged: $type")
+            if (type != null) check(response.substringAfter("\r\n\r\n").toByteArray(Charsets.ISO_8859_1).contentEquals(expected), "Binary response bytes: $type")
+        }
+        val loopback = exchange("GET /api/notes HTTP/1.1\r\nAccept-Encoding: gzip\r\n\r\n") { _, _ -> result }.first
+        check(!loopback.contains("Content-Encoding:") && !loopback.contains("Vary:") && loopback.substringAfter("\r\n\r\n") == result.toString(), "WebView and USB ignore gzip even for large JSON")
         println("HTTP framing: $assertions assertions passed")
     }
 }
