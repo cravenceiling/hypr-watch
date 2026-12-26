@@ -137,6 +137,13 @@ object NotesListTest {
         val status = syncable.sync.status()
         check(status.getString("state") == "up_to_date" && status.getString("message") == "9 active notes checked", "Status: $status")
         check(status.getLong("at") > reportedAt, "Status shows the latest check time")
+
+        // Same state, new message: a phone-only note turned on waits for room, so the count changes without a watch write.
+        syncable.notes.records["phone4"]!!.put("watch_enabled", true)
+        check(syncable.cycle() == "true", "Cycle with one more waiting note finishes")
+        check(note("phone4").getString("watch_state") == "watch_full", "Newly wanted note waits for room")
+        val changed = JSONObject(syncable.notes.meta("sync_report")!!)
+        check(changed.getString("state") == "up_to_date" && changed.getString("message") == "10 active notes checked", "Changed count reported: $changed")
         val allListed = all.notes.listed
         all.cycle()
         check(all.notes.listed - allListed == 55, "Listing every note reads all 55, not ${all.notes.listed - allListed}")

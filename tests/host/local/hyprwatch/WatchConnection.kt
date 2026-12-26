@@ -18,10 +18,13 @@ class WatchConnection {
     var ignoreCreate = false
     var lagAfterCreateMs = 0L
     private var listVisibleAt = 0L
+    private var reads = 0L
 
     fun status(): JSONObject = JSONObject().put("state", "connected")
 
-    fun reminders(): JSONObject = JSONObject().put("items", if (System.currentTimeMillis() < listVisibleAt) JSONArray() else JSONArray(items.toString())).put("capacity", capacity)
+    // Like the real connection, every list carries a received_at that differs from the previous read.
+    fun reminders(): JSONObject =
+        JSONObject().put("items", if (System.currentTimeMillis() < listVisibleAt) JSONArray() else JSONArray(items.toString())).put("capacity", capacity).put("received_at", ++reads)
 
     fun createSilent(t: String, s: Long): Long {
         creates++

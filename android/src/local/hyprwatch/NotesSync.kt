@@ -96,6 +96,8 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     private fun cycle(): Boolean {
         val snapshot = watch.reminders()
         val items = snapshot.getJSONArray("items")
+        // received_at changes on every read; without it an unchanged watch list matches the stored one and is not rewritten.
+        snapshot.remove("received_at")
         snapshot.toString().let { if (it != notes.meta("last_watch_snapshot")) notes.meta("last_watch_snapshot", it) }
         val pending = notes.meta("pending_write")
         if (pending != null) {
