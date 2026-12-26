@@ -73,6 +73,8 @@ features run one at a time each and two at once in all; retry when it
 finishes); 411 means a chunked body (send Content-Length); 413 means a body
 over 100,000 bytes; 503 means an unavailable/interrupted operation. Errors are
 `{"error": "..."}`.
+The request line and headers must finish within 4 seconds of starting to read
+the request. Bodies retain the 40-second timeout between reads.
 A started sync response is not a completion acknowledgement. Poll `/sync`
 until `state` is `done` or `failed`. Inspect each note's `watch_state` for
 note-specific attention; normal successful state is `synced`.
@@ -544,7 +546,8 @@ these differences:
   unanswered until that minute ends.
 - `/status` reads `connection: "Wi-Fi (TLS)"`.
 - At most 8 connections at once and 2 per remote address (one more is
-  closed), 10 seconds for the TLS handshake, 40 seconds between reads. A
+  closed), 10 seconds for the TLS handshake, then 4 seconds for the request
+  line and headers, and 40 seconds between body reads. A
   connection that hasn't sent an authenticated, allowed request 15 seconds
   after it was accepted is closed, however slowly it sends.
 - A request that fails in any way, a body nested deeply enough to overflow
