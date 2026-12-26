@@ -148,3 +148,29 @@ test('kept cards match freshly built ones through edits, searches, selection, de
   assert.deepEqual([...vm.runInContext('noteCards', r.context).keys()].sort(), ['id-1', 'id-4'], 'deleted notes leave the cache');
   assert.equal(r.html('notes'), r.fresh('notes'));
 });
+
+test('a card is rebuilt when body, watch title or done change without a new updated_at', () => {
+  const r = rig([note(1), note(2), note(3)]);
+  r.render();
+  const [first, second, third] = r.list('notes');
+
+  r.state.notes = [note(1, { body: 'Fresh body text' }), note(2, { watch_title: 'Wrist label' }), note(3, { done: true })];
+  r.render();
+  assert.equal(r.shown('notes'), 'id-1 id-2');
+  assert.equal(r.shown('done-notes'), 'id-3');
+  assert.notEqual(r.list('notes')[0], first);
+  assert.notEqual(r.list('notes')[1], second);
+  assert.notEqual(r.list('done-notes')[0], third);
+  assert.equal(r.list('notes')[0].querySelector('.note-body').textContent, 'Fresh body text');
+  assert.equal(r.list('done-notes')[0].className, 'note is-done');
+  assert.equal(r.list('done-notes')[0].querySelector('.check').attributes.get('aria-label'), 'Reopen: Note 3');
+  assert.equal(r.html('notes'), r.fresh('notes'));
+  assert.equal(r.html('done-notes'), r.fresh('done-notes'));
+
+  r.search('fresh body');
+  assert.equal(r.shown('notes'), 'id-1');
+  r.search('body of note 1');
+  assert.equal(r.shown('notes'), '');
+  r.search('wrist label');
+  assert.equal(r.shown('notes'), 'id-2');
+});

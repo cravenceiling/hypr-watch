@@ -692,6 +692,8 @@ h2.section-title::before,
   transition: background-color 120ms ease;
   /* Thousands of notes: lay out only the cards near the viewport. */
   content-visibility: auto;
+  /* WebView before 95 drops the auto form; without this line off-screen cards collapse to 0 height. */
+  contain-intrinsic-size: 96px;
   contain-intrinsic-size: auto 96px;
 }
 
