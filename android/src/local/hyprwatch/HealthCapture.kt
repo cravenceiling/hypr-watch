@@ -34,7 +34,9 @@ import kotlin.math.roundToInt
  *
  * A stored version is complete when it was fetched while the watch listed its id as past (8/2).
  * One fetched from today's list (8/1) may still grow, so a past id without a complete version is
- * fetched once more.
+ * fetched once more. A screen unlock capture skips a today id stored within [TODAY_REFETCH_MS]:
+ * today's files keep growing, and refetching each whole on every unlock stored a new version
+ * each time. Connect, user syncs and the past list still fetch every id.
  */
 class HealthCapture(
     private val files: Files,
@@ -99,6 +101,9 @@ class HealthCapture(
         val queue = ArrayDeque<ByteArray>()
         val deferred = ArrayDeque<ByteArray>()
         var full = false
+
+        /** Started by [startIfDue]: today ids stored within [TODAY_REFETCH_MS] wait in [deferred] for a user sync. */
+        var unlock = false
         var timeouts = 0
         var transfer: Transfer? = null
 
@@ -117,6 +122,9 @@ class HealthCapture(
 
     /** Stored ids whose 8/5 the link has not taken yet, oldest first; a disconnect forgets them, and the next lists name them again. */
     private val unacked = ArrayDeque<ByteArray>()
+
+    /** Hex id -> when a version of it was last stored from today's list (8/1). */
+    private val todayStoredAt = HashMap<String, Long>()
 
     private enum class Outcome { STORED, FAILED, OVERSIZED }
 
@@ -147,6 +155,7 @@ class HealthCapture(
         skipped.clear()
         runErrors = 0
         startedAt = clock()
+        todayStoredAt.values.removeAll { startedAt - it >= TODAY_REFETCH_MS }
         if (!port.send(fetchToday(), false)) {
             stop("Watch is not connected or could not accept a health request. Try syncing again.")
             return false
@@ -170,7 +179,11 @@ class HealthCapture(
 
     /** Rate-limited start for automatic triggers such as screen unlock. */
     @Synchronized
-    fun startIfDue(intervalMs: Long): Boolean = if (startedAt != 0L && clock() - startedAt < intervalMs) false else start()
+    fun startIfDue(intervalMs: Long): Boolean {
+        if (startedAt != 0L && clock() - startedAt < intervalMs || !start()) return false
+        run!!.unlock = true
+        return true
+    }
 
     /** 8/1 (today) or 8/2 (past) reply: N concatenated 7-byte file ids. */
     @Synchronized
@@ -207,6 +220,7 @@ class HealthCapture(
                         // Listed again, so its ack was lost or never sent. Sent between files.
                         unacked.addLast(id)
                     }
+                    sub == 1 && r.unlock && !r.full && hex(id) in todayStoredAt -> r.deferred.addLast(id)
                     !r.full && total >= MAX_FETCHES_PER_RUN -> {
                         r.deferred.addLast(id)
                         deferred++
@@ -449,6 +463,7 @@ class HealthCapture(
     private fun store(r: Run, id: ByteArray, crc: Long, data: ByteArray): String? {
         try {
             if (files.save(id, crc, data, r.listed[hex(id)] == true, clock())) stored++
+            if (r.listed[hex(id)] == false) todayStoredAt[hex(id)] = clock()
         } catch (e: Exception) {
             return "Could not store health file ${hex(id)}: ${e.message}"
         }
@@ -531,6 +546,9 @@ class HealthCapture(
         const val MAX_FILE_BYTES = 4 * 1024 * 1024
         /** Automatic captures stop here; a user sync drains the full listed queue. */
         const val MAX_FETCHES_PER_RUN = 2_000
+
+        /** Between user syncs, today's numbers lag the watch by at most this: one bar of the hourly series. */
+        const val TODAY_REFETCH_MS = 60 * 60_000L
 
         /** Bounds memory for distinct listed ids, stored or not. */
         const val MAX_LISTED_PER_RUN = 20_000

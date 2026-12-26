@@ -109,7 +109,10 @@ the watch. The arriving id is checked even when its buffer was discarded.
 Three consecutive file timeouts end a capture with its fetched/total counts.
 Automatic captures fetch up to
 2,000 files; a user sync drains all listed files, including any deferred by
-the automatic capture it joins. HealthIngest runs on a
+the automatic capture it joins. A screen unlock capture skips each id on
+today's list that it stored within the last hour (in memory, so a service
+restart fetches again); connect, a user sync and the past list still fetch
+it. HealthIngest runs on a
 background thread after each new version. For each id it keeps the rows of the
 newest version that parses, in minute, daily, sleep, manual-sample and workout
 tables. Any new version of an id makes it pending again, even one whose

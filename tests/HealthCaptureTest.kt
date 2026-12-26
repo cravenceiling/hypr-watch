@@ -179,6 +179,7 @@ object HealthCaptureTest {
         pacing()
         invalidVersions()
         completion()
+        unlockRefetch()
 
         println("Health capture lists, versions, reassembly, CRC, timeouts, limits, profile: $assertions assertions passed")
     }
@@ -199,6 +200,74 @@ object HealthCaptureTest {
         val third = r.capture.sync()
         r.timer.fire()
         check(third.get().getInt("errors") == 1 && third.get().getString("last_error") == "Watch did not list health files", "A list timeout completes joined callers")
+    }
+
+    /** Today's files grow all day: unlock captures refetch one at most hourly, every other trigger always. */
+    private fun unlockRefetch() {
+        val a = "01020304000301"
+        val b = "0a0b0c0d000401"
+        val unlock = 15 * 60_000L
+        val r = Rig()
+        fun body(minutes: Int) = "00".repeat(minutes + 1)
+        fun capture(start: () -> Boolean, today: String, past: String = "", deliver: Map<String, String> = emptyMap()) {
+            check(start(), "Capture starts")
+            r.capture.onList(1, bytes(today))
+            r.capture.onList(2, bytes(past))
+            while (r.status("state") == "fetching") {
+                val id = r.status("current") as String
+                r.capture.onChunk(chunk(1, 1, file(id, deliver.getValue(id))))
+            }
+            check(r.status("state") == "idle", "Capture finished")
+        }
+
+        capture(r.capture::start, a + b, deliver = mapOf(a to body(1), b to body(1)))
+        check(r.requests() == listOf(a, b) && r.files.stored[a]!!.size == 1, "Connect fetches today's files")
+
+        r.now += unlock
+        capture({ r.capture.startIfDue(unlock) }, a + b)
+        check(r.requests() == listOf(a, b), "An unlock within the hour asks for no today file: ${r.requests()}")
+        check(r.status("total") == 0 && r.status("deferred") == 0 && r.status("already_stored") == 0 && r.status("errors") == 0, "Skipped ids are not counted as left over")
+        check(r.files.stored[a]!!.size == 1 && r.files.stored[b]!!.size == 1, "No new version stored")
+
+        r.now += unlock
+        capture(r.capture::start, a, deliver = mapOf(a to body(30)))
+        check(r.requests() == listOf(a, b, a) && r.files.stored[a]!!.size == 2, "A reconnect within the hour still fetches")
+
+        r.now += unlock
+        val joined = r.capture.startIfDue(unlock)
+        r.capture.onList(1, bytes(a + b))
+        check(r.requests() == listOf(a, b, a) && r.status("state") == "listing", "Unlock waits for the past list with no request")
+        val done = r.capture.sync()
+        r.capture.onList(2, ByteArray(0))
+        r.capture.onChunk(chunk(1, 1, file(a, body(45))))
+        r.capture.onChunk(chunk(1, 1, file(b, body(45))))
+        check(joined && done.get().getInt("total") == 2 && done.get().getJSONArray("file_ids").length() == 2, "A user sync joining an unlock fetches the skipped ids")
+        check(r.requests() == listOf(a, b, a, a, b) && r.files.stored[a]!!.size == 3 && r.files.stored[b]!!.size == 2, "User sync stored both")
+
+        // The window counts from the last store, not from the unlock limit (a one-minute limit here).
+        r.now += 59 * 60_000L
+        capture({ r.capture.startIfDue(60_000L) }, a + b)
+        check(r.requests().size == 5, "59 minutes after the last store an unlock still skips")
+        r.now += 60_000L
+        capture({ r.capture.startIfDue(60_000L) }, a + b, deliver = mapOf(a to body(105), b to body(105)))
+        check(r.requests() == listOf(a, b, a, a, b, a, b) && r.files.stored[a]!!.size == 4, "An hour after the last store an unlock fetches again")
+
+        // A drop mid-file stores nothing, so the next unlock asks for the new id c again.
+        val c = "11121314000301"
+        r.now += unlock
+        check(r.capture.startIfDue(unlock), "Unlock capture starts")
+        r.capture.onList(1, bytes(c))
+        r.capture.onChunk(chunk(2, 1, file(c, body(120)).copyOfRange(0, 10)))
+        r.capture.stop("Watch disconnected during health sync")
+        check(r.files.stored[c] == null, "A partial file is not stored")
+        r.now += unlock
+        capture({ r.capture.startIfDue(unlock) }, a + c, deliver = mapOf(c to body(135)))
+        check(r.requests() == listOf(a, b, a, a, b, a, b, c, c) && r.files.latest(c) == hex(file(c, body(135))), "The unlock after a drop fetches the file again")
+
+        // Day end: the past list asks for a once more even within the hour, and that version is complete.
+        r.now += unlock
+        capture({ r.capture.startIfDue(unlock) }, "", past = a, deliver = mapOf(a to body(1440)))
+        check(r.requests().last() == a && r.requests().size == 10 && r.files.isComplete(file(a, body(1440))), "A past id is fetched within the hour")
     }
 
     private fun profile() {

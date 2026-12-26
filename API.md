@@ -109,7 +109,9 @@ success time survives service restarts; phases and errors last for this
 service instance. `done` means health rows are ready to read, and does not
 wait for the optional Health Connect export.
 User syncs fetch all listed health files, including files beyond the automatic
-capture's 2,000-file limit. Files larger than 4 MB are drained without storing
+capture's 2,000-file limit. Screen unlock captures skip today's files stored
+within the last hour, so between syncs today's health reads can lag the watch
+by up to an hour; a user sync and each connect fetch them. Files larger than 4 MB are drained without storing
 or acknowledging them, so the watch keeps them. Their arriving ids, observed
 sizes and times persist in health.db settings; later syncs do not request them.
 `skipped` contains one warning, for example "1 health file on the watch is too

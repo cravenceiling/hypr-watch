@@ -75,7 +75,9 @@ Android app through this API.
 
 After each authentication the app sends the health profile, if one is set, and
 then fetches the watch's activity files. It also fetches on screen unlock, at
-most every 15 minutes, and on the shared **Sync** action. The watch lists
+most every 15 minutes, and on the shared **Sync** action. An unlock skips
+today's files it fetched within the last hour, so press **Sync** for
+up-to-the-minute numbers. The watch lists
 today's files (8/1) and past files (8/2); the app requests each new one (8/3)
 and receives it on channel 5. Raw files go to `health.db` in app storage, one
 version per file id and CRC-32. A version fetched from the past list is marked
