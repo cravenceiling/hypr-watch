@@ -275,26 +275,48 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
 
     // ---- ingest (HealthIngest.Store) ----
 
-    // Reads only health_files_versions, never the rows, whose raw BLOB puts these columns on overflow pages.
-    override fun versions(): List<FileVersion> =
-        sql.query("SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions", emptyList()) { c ->
+    // seq is the rowid. health_files has no INTEGER PRIMARY KEY, nothing deletes its rows and nothing
+    // runs VACUUM, so SQLite gives each new row max(rowid)+1 and a row commits after every lower one.
+    override fun lastSeq(): Long = sql.query("SELECT coalesce(max(rowid),0) FROM health_files", emptyList()) { c -> if (c.next()) c.long(0) else 0L }
+
+    /** Every version. */
+    fun versions(): List<FileVersion> = versions(0, Long.MAX_VALUE)
+
+    /** Every mark. */
+    fun ingested(): Map<String, IngestMark> = ingested(0, Long.MAX_VALUE)
+
+    // Reads only health_files_versions, never the rows, whose raw BLOB puts these columns on overflow
+    // pages. Android reads a long result in windows, running the query again for each one; the bound
+    // on rowid keeps a version saved meanwhile from shifting the rows between windows.
+    override fun versions(after: Long, through: Long): List<FileVersion> =
+        sql.query(
+            "SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE rowid<=?" + if (after == 0L) "" else " AND $ADDED",
+            if (after == 0L) listOf(through.toString()) else listOf(through.toString(), after.toString(), through.toString()),
+        ) { c ->
             val out = ArrayList<FileVersion>()
             while (c.next()) out.add(FileVersion(c.string(0), c.long(1), c.long(2), c.long(3)))
             out
         }
 
-    override fun ingested(): Map<String, IngestMark> =
-        sql.query("SELECT id_hex,crc,parser_version,versions FROM health_ingest", emptyList()) { c ->
+    override fun ingested(after: Long, through: Long): Map<String, IngestMark> =
+        sql.query(
+            "SELECT id_hex,crc,parser_version,versions FROM health_ingest" + if (after == 0L) "" else " WHERE $ADDED",
+            if (after == 0L) emptyList() else listOf(after.toString(), through.toString()),
+        ) { c ->
             val out = HashMap<String, IngestMark>()
             while (c.next()) out[c.string(0)] = IngestMark(c.long(1), c.long(2).toInt(), c.long(3).toInt())
             out
         }
 
-    override fun pendingIds(parserVersion: Int): Set<String> =
+    /** Every pending id. */
+    fun pendingIds(parserVersion: Int): Set<String> = pendingIds(parserVersion, 0, Long.MAX_VALUE)
+
+    override fun pendingIds(parserVersion: Int, after: Long, through: Long): Set<String> =
         sql.query(
-            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions WHERE rowid<=?" +
+                (if (after == 0L) "" else " AND $ADDED") + " GROUP BY id_hex) f " +
                 "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?",
-            listOf(parserVersion.toString()),
+            (if (after == 0L) listOf(through) else listOf(through, after, through)).map(Long::toString) + parserVersion.toString(),
         ) { c ->
             val out = HashSet<String>()
             while (c.next()) out.add(c.string(0))
@@ -589,6 +611,9 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val MINUTES_DATE_INDEX = "CREATE INDEX health_minutes_date ON health_minutes(date,file_rank)"
 
         private const val FILES_INDEX = "CREATE INDEX IF NOT EXISTS health_files_versions ON health_files(id_hex,first_seen,crc,complete)"
+
+        // Ids with a version in the rowid range bound to its two arguments; id_hex comes before the raw BLOB, so no overflow page is read.
+        private const val ADDED = "id_hex IN (SELECT id_hex FROM health_files WHERE rowid>? AND rowid<=?)"
 
         /** True for a row of [table] (aliased [row]) unless a higher-ranked file has a row with the same [key]. */
         private fun latest(table: String, row: String, vararg key: String): String =
