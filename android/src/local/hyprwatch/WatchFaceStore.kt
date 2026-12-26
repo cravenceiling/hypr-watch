@@ -38,8 +38,14 @@ class WatchFaceStore(
 ) {
     data class Page(val faces: List<StoreFace>, val hasMore: Boolean)
 
-    private val images = Semaphore(1)
+    // Two previews share the two catalog slots with list and detail calls, which wait up to a second.
+    private val images = Semaphore(2)
     private val catalog = Semaphore(2)
+
+    /** The latest list page, under its firmware key and cache time, so its previews need no detail call. */
+    private class Listed(val version: String?, val at: Long, val faces: Map<String, StoreFace>)
+
+    @Volatile private var listed: Listed? = null
 
     private var evictedAt = Long.MIN_VALUE
 
@@ -58,8 +64,11 @@ class WatchFaceStore(
 
     fun list(page: Int, size: Int): Page {
         require(page in 1..1000 && size in 1..40) { "Use page 1 to 1000 and size 1 to 40" }
-        val body = metadata("list-$page-$size", "list&page=$page&size=$size")
-        return Page(parseList(body, log), (data(body) as JSONArray).length() == size)
+        val version = version()
+        val (body, at) = metadata("list-$page-$size", "list&page=$page&size=$size", version = version)
+        val faces = parseList(body, log)
+        listed = Listed(version, at, faces.take(40).associateBy { it.id })
+        return Page(faces, (data(body) as JSONArray).length() == size)
     }
 
     fun detail(id: String, refresh: Boolean = false): StoreFace {
@@ -68,7 +77,7 @@ class WatchFaceStore(
         val missing = File(cache, "detail-$id.missing")
         if (fresh(missing, MISSING_TTL)) throw NotFound()
         try {
-            return parseDetail(metadata("detail-$id", "detail&id=$id", refresh)).also {
+            return parseDetail(metadata("detail-$id", "detail&id=$id", refresh).first).also {
                 if (it.id != id) throw IOException("The catalog returned another watch face")
             }
         } catch (e: NotFound) {
@@ -77,11 +86,13 @@ class WatchFaceStore(
         }
     }
 
-    private fun metadata(key: String, query: String, refresh: Boolean = false): String {
+    private fun version(): String? = firmware()?.takeIf { it.isNotEmpty() }?.let { URLEncoder.encode(it, "UTF-8") }
+
+    /** Returns the body and when it was cached; a copy read from disk keeps its original time. */
+    private fun metadata(key: String, query: String, refresh: Boolean = false, version: String? = version()): Pair<String, Long> {
         evict()
-        val version = firmware()?.takeIf { it.isNotEmpty() }?.let { URLEncoder.encode(it, "UTF-8") }
         val file = File(cache, key + (version?.let { "-$it" } ?: "") + ".json")
-        if (!refresh && fresh(file, METADATA_TTL)) return file.readText()
+        if (!refresh && fresh(file, METADATA_TTL)) return file.readText() to file.lastModified()
         return try {
             val url = "$BASE/${query.substringBefore('&')}?model=$MODEL" + query.substringAfter('&', "").let { if (it.isEmpty()) "" else "&$it" } + (version?.let { "&firmware_version=$it" } ?: "")
             val body = String(catalogGet(url), Charsets.UTF_8)
@@ -93,11 +104,11 @@ class WatchFaceStore(
                 throw IOException("The catalog returned invalid face details", e)
             }
             save(file, body.toByteArray(Charsets.UTF_8))
-            body
+            body to file.lastModified()
         } catch (e: NotFound) {
             throw e
         } catch (e: IOException) {
-            if (!refresh && file.isFile && now() - file.lastModified() < IMAGE_TTL) file.readText() else throw e
+            if (!refresh && file.isFile && now() - file.lastModified() < IMAGE_TTL) file.readText() to file.lastModified() else throw e
         }
     }
 
@@ -113,7 +124,8 @@ class WatchFaceStore(
         evict()
         val file = File(cache, "preview-$id-$index.png")
         if (fresh(file, IMAGE_TTL)) return file.readBytes()
-        val face = detail(id)
+        val face = listed?.takeIf { it.version == version() && now() - it.at in 0 until METADATA_TTL }
+            ?.faces?.get(id)?.takeIf { index < it.previews.size } ?: detail(id)
         val url = face.previews.getOrNull(index) ?: throw IllegalArgumentException("This face has no preview")
         require(imageAllowed(face, url)) { "Preview host is not in this face's catalog entry" }
         if (!images.tryAcquire()) throw Http.Conflict("Another preview is loading; try again")

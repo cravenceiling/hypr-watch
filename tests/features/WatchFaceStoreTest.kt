@@ -62,13 +62,14 @@ object WatchFaceStoreTest {
             }
             check(store.list(1, 2).faces == listOf(face))
             check(store.list(1, 2).faces == listOf(face) && requests == 1)
+            // The listed entry's preview URL serves the image without a detail request.
             check(store.image("/api/watch-faces/catalog/123/preview/0").contentEquals(png))
-            check(requests == 3)
-            check(store.image("/api/watch-faces/catalog/123/preview/0").contentEquals(png) && requests == 3)
+            check(requests == 2)
+            check(store.image("/api/watch-faces/catalog/123/preview/0").contentEquals(png) && requests == 2)
             for (path in listOf("/api/watch-faces/catalog/123/preview/0?url=https://example.com", "/api/watch-faces/catalog/../preview/0", "/api/watch-faces/catalog/123/preview/https://example.com")) {
                 fails("Invalid watch face preview path") { store.image(path) }
             }
-            check(requests == 3)
+            check(requests == 2)
             fails("no preview") { store.image("/api/watch-faces/catalog/123/preview/2") }
             fails("Invalid preview") { store.image("/api/watch-faces/catalog/123/preview/20") }
             fails("Not a watch face file") { store.download("123") {} }
