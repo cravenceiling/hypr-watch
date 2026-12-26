@@ -314,10 +314,12 @@ object HealthTablesTest {
             fun nights(source: Int?): List<SleepRow> {
                 var bed = base + random.nextInt(days * 48) * 1800L
                 return List(if (random.nextInt(8) == 0) 20 + random.nextInt(30) else random.nextInt(6)) {
-                    val length = when (random.nextInt(10)) {
-                        0 -> 0L
-                        1 -> -1800L * (1 + random.nextInt(4))
-                        2 -> 1800L * (1 + random.nextInt(3))
+                    val length = when (random.nextInt(40)) {
+                        in 0..3 -> 0L
+                        // Up to 5 days, past the first read's 2 days of margin.
+                        4 -> 1800L * (48 + random.nextInt(193))
+                        in 5..8 -> -1800L * (1 + random.nextInt(4))
+                        in 9..12 -> 1800L * (1 + random.nextInt(3))
                         else -> 1800L * (4 + random.nextInt(24))
                     }
                     night(bed, bed + length, random.nextInt(4) != 0, source ?: (1 + random.nextInt(2))).also {

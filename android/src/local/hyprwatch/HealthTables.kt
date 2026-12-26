@@ -630,7 +630,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val FILES_INDEX = "CREATE INDEX IF NOT EXISTS health_files_versions ON health_files(id_hex,first_seen,crc,complete)"
 
         // Version 10: an ingest reads the longest night from here instead of from every sleep row.
-        private const val SLEEP_LENGTH_INDEX = "CREATE INDEX health_sleep_length ON health_sleep(wakeup_time-bed_time)"
+        private const val SLEEP_LENGTH_INDEX = "CREATE INDEX IF NOT EXISTS health_sleep_length ON health_sleep(wakeup_time-bed_time)"
 
         /** True for a row of [table] (aliased [row]) unless a higher-ranked file has a row with the same [key]. */
         private fun latest(table: String, row: String, vararg key: String): String =
