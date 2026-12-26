@@ -221,7 +221,8 @@ class Features(
     private val ackHandlers = ArrayList<() -> Unit>()
     private val slowOperations = Semaphore(2)
     private var port: WatchPort? = null
-    @Volatile private var installing = false
+    // The thread running install(), which must not use settings; other threads may meanwhile.
+    @Volatile private var installer: Thread? = null
 
     // Bumped by each connect and disconnect, so a submitted task never runs in a later session.
     @Volatile private var session = 0L
@@ -237,11 +238,11 @@ class Features(
     fun install(port: WatchPort) {
         check(this.port == null) { "Features are installed once" }
         this.port = port
-        installing = true
+        installer = Thread.currentThread()
         try {
             for (f in features) f.install(Host(f, port))
         } finally {
-            installing = false
+            installer = null
         }
         routes.sortWith(SPECIFIC_FIRST)
         if (chunkHandlers.isNotEmpty()) port.onChunk { c -> for (h in chunkHandlers) linkThread("activity chunk") { h(c) } }
@@ -329,7 +330,7 @@ class Features(
 
     private inner class Host(private val f: WatchFeature, private val port: WatchPort) : FeatureHost {
         override val connected: Boolean get() = port.connected
-        override val settings = FeatureSettings(store, "feature.${f.name}.") { check(!installing) { "${f.name}: use settings from a hook, handler or route, not in install()" } }
+        override val settings = FeatureSettings(store, "feature.${f.name}.") { check(installer !== Thread.currentThread()) { "${f.name}: use settings from a hook, handler or route, not in install()" } }
         override val phone: Phone get() = this@Features.phone
 
         override fun on(type: Int, sub: Int, handler: (Map<Int, List<Any>>) -> Unit) {
@@ -419,7 +420,7 @@ class Features(
 
         override fun log(message: String) = this@Features.log(message)
 
-        private fun registering() = check(installing) { "${f.name}: register commands and routes in install()" }
+        private fun registering() = check(installer != null) { "${f.name}: register commands and routes in install()" }
     }
 
     private companion object {

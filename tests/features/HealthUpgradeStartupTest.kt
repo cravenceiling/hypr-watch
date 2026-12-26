@@ -23,7 +23,7 @@ object HealthUpgradeStartupTest {
      * HealthStore's locking over sqlite-jdbc: the first call opens health.db through [OpenOnce] and
      * runs the upgrade from version 8, after [slow], under the store's lock, so every other call waits for it.
      */
-    private class UpgradingStore(private val sql: JdbcSql, private val slow: () -> Unit) : HealthFeature.Store, SettingsStore, HealthApi.Source {
+    private class UpgradingStore(val sql: JdbcSql, private val slow: () -> Unit) : HealthFeature.Store, SettingsStore, HealthApi.Source {
         val tables = HealthTables(sql)
 
         @Volatile var openedBy: String? = null
@@ -142,6 +142,10 @@ object HealthUpgradeStartupTest {
         return sql
     }
 
+    /** Each schema object as type, name and its CREATE statement with whitespace collapsed. */
+    private fun schema(sql: JdbcSql): List<String> =
+        sql.rows("SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").map { it.replace(Regex("\\s+"), " ") }
+
     private fun routeDays(features: Features): JSONObject = features.route("GET", DAYS, JSONObject())!!
 
     /** What the routes answer with no upgrade pending: the same database, opened before features install. */
@@ -234,6 +238,8 @@ object HealthUpgradeStartupTest {
         check(alarms.length() == 1 && alarms.getJSONObject(0).getString("label") == "Gym" && alarms.getJSONObject(0).getString("time") == "07:30", "The saved alarm label shows: $alarms")
         check(synchronized(logs) { logs.none { it.contains("failed") } }, "No feature failed: $logs")
         check(store.attempts == 1, "health.db opened once: ${store.attempts}")
+        val fresh = JdbcSql().also { HealthTables(it).create() }
+        check(schema(store.sql) == schema(fresh), "The frozen version 8 upgrades to the current schema: ${schema(store.sql) - schema(fresh).toSet()}")
 
         failingUpgrade()
         println("Health upgrade at startup: install took $installMs ms during the upgrade; $assertions assertions passed")
