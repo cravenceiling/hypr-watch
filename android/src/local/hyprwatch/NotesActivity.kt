@@ -305,7 +305,8 @@ class NotesActivity : Activity() {
     private fun loadWhenServing(tries: Int) {
         if (isDestroyed) return
         when {
-            NotesService.serving -> loadPage()
+            // A service that a restore is stopping still reads as serving until its onDestroy.
+            NotesService.serving && !PhoneBackup.restoring -> loadPage()
             // A restore keeps the service stopped for as long as its swap takes, so the tries wait for it.
             tries > 0 || working -> Handler(Looper.getMainLooper()).postDelayed({ loadWhenServing(if (working) tries else tries - 1) }, 50)
             else -> loadPage()
