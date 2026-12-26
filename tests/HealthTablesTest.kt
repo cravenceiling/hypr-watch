@@ -2,7 +2,7 @@ package local.hyprwatch
 
 import java.util.zip.CRC32
 
-/** HealthTables-only checks on real SQLite: migrations, query plans, and how few sleep rows a pass rewrites. */
+/** HealthTables-only checks on real SQLite: migrations, query plans, and which sleep rows a pass reads and rewrites. */
 object HealthTablesTest {
     private lateinit var eq: (Any?, Any?, String) -> Unit
 
@@ -13,6 +13,7 @@ object HealthTablesTest {
         oversizedPersistence()
         plans()
         sleepUpdates()
+        sleepChains()
         invalidVersions()
         sleepDetailsRoundTrip()
     }
@@ -90,12 +91,23 @@ object HealthTablesTest {
         t8.create()
         v8.exec("DROP INDEX health_minutes_date")
         v8.exec("CREATE INDEX health_minutes_date ON health_minutes(date)")
+        v8.exec("DROP INDEX health_sleep_length")
         v8.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps) VALUES (60,-1,'1970-01-01',0,5),(60,7,'1970-01-01',0,6),(120,-1,'1970-01-01',0,7)")
         v8.exec("INSERT INTO health_sleep(bed_time,file_rank,wakeup_time,date,tz_offset,finished,stages,source,win) VALUES (1,-1,2,'1970-01-01',0,1,'[]',0,1)")
         val before = v8.rows("SELECT * FROM health_minutes ORDER BY time,file_rank") + v8.rows("SELECT * FROM health_sleep")
         t8.upgrade(8)
         eq(shape(v8), expected, "version 8 upgrades to the current schema")
         eq(v8.rows("SELECT * FROM health_minutes ORDER BY time,file_rank") + v8.rows("SELECT * FROM health_sleep"), before, "every row survives, imported ones too")
+
+        // Version 9: no index of night lengths.
+        val v9 = JdbcSql()
+        val t9 = HealthTables(v9)
+        t9.create()
+        v9.exec("DROP INDEX health_sleep_length")
+        v9.exec("INSERT INTO health_sleep(bed_time,file_rank,wakeup_time,date,tz_offset,finished,stages,source,win) VALUES (1,7,2,'1970-01-01',0,1,'[]',2,1)")
+        t9.upgrade(9)
+        eq(shape(v9), expected, "version 9 upgrades to the current schema")
+        eq(v9.rows("SELECT bed_time,file_rank,win FROM health_sleep"), listOf("1|7|1"), "sleep rows and their picks survive")
 
         // Version 1: one copy per id, CRC-32 in the file's last 4 bytes, and a made-up profile.
         val v1 = JdbcSql()
@@ -231,6 +243,100 @@ object HealthTablesTest {
         }
         eq(plan("SELECT * FROM health_daily WHERE +file_rank=-1 AND date BETWEEN 'a' AND 'b'").single().contains("(date>? AND date<?)"), true,
             "imported daily rows are found by day")
+        eq(plan("SELECT wakeup_time-bed_time FROM health_sleep ORDER BY wakeup_time-bed_time DESC LIMIT 1"), listOf("SCAN health_sleep USING COVERING INDEX health_sleep_length"), "the longest night is one index entry")
+        eq(plan("SELECT * FROM health_sleep WHERE bed_time BETWEEN 1 AND 2 AND (bed_time>=1 OR wakeup_time>=1) ORDER BY bed_time"),
+            listOf("SEARCH health_sleep USING INDEX sqlite_autoindex_health_sleep_1 (bed_time>? AND bed_time<?)"), "an ingest reads the nights near its file by bed time")
+    }
+
+    /**
+     * An ingest re-picks only the nights chained by overlap to the file it changed. The picks must
+     * equal one pass over every row however far the chain reaches, so a change at one end of a
+     * week of overlapping records flips the other end.
+     */
+    private fun sleepChains() {
+        val base = 1_767_225_600L
+        val h = 3600L
+        val ids = List(12) { HealthFileId(base - 86_400 + it * 60L, 4, 2, HealthFileType.ACTIVITY, 8, HealthDetailType.DETAILS) }
+        val fileOf = ids.withIndex().associate { (n, id) -> id.rank to "$n" } + (HealthTables.IMPORT_RANK to "import")
+        fun night(bed: Long, wake: Long, finished: Boolean = true, source: Int = HealthIngest.SOURCE_SLEEP) =
+            SleepRow(bed, wake, 0, finished, null, null, null, null, null, null, emptyList(), source)
+        fun put(t: HealthTables, n: Int, nights: List<SleepRow>) =
+            t.replace(ids[n].toHex(), IngestMark(n.toLong(), HealthIngest.PARSER_VERSION, 1), HealthRows(sleep = nights), IngestOutcome("parsed", null), 0)
+        fun rows(sql: JdbcSql) = sql.rows("SELECT file_rank,bed_time,wakeup_time,finished,source,win FROM health_sleep").map { r ->
+            val v = r.split("|").map { it.toLong() }
+            SleepCandidate(v[0], v[1], v[2], v[3] != 0L, v[4].toInt()) to (v[5] != 0L)
+        }
+        fun label(c: SleepCandidate) = "${c.bedTime - base}s/${fileOf.getValue(c.fileRank)}"
+        // Winners as "bed seconds after base/file", stored and from one pass over every row.
+        fun stored(sql: JdbcSql) = rows(sql).filter { it.second }.map { it.first }.sortedWith(compareBy({ it.bedTime }, { it.fileRank })).map(::label)
+        fun onePass(sql: JdbcSql) = HealthIngest.sleepWinners(rows(sql).map { it.first }).sortedWith(compareBy({ it.bedTime }, { it.fileRank })).map(::label)
+
+        // 31 records in one file, each 10 h from bed, 4 h after the last: each is the same night as its
+        // neighbours only, so the picks alternate along 5 days.
+        val chain = SqlHealth()
+        put(chain.tables, 1, List(31) { night(base + it * 4 * h, base + it * 4 * h + 10 * h) })
+        val even = listOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120).map { "${it * h}s/1" }
+        val odd = listOf(4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116).map { "${it * h}s/1" }
+        eq(stored(chain.sql), even, "a chain of overlapping records: every other one shows")
+        put(chain.tables, 2, listOf(night(base - h, base + 9 * h)))
+        eq(stored(chain.sql), listOf("${-h}s/2") + odd, "a higher-ranked first night flips every pick to the far end, 5 days on")
+        put(chain.tables, 2, emptyList())
+        eq(stored(chain.sql), even, "and dropping it flips them back")
+
+        // The imported night is the same night only as the watch record that loses (see sleepWinners()).
+        val imported = SqlHealth()
+        imported.tables.importRows(HealthRows(sleep = listOf(night(base + 850, base + 1850, source = HealthIngest.SOURCE_IMPORT))), dryRun = false)
+        put(imported.tables, 1, listOf(night(base, base + 1000)))
+        eq(stored(imported.sql), listOf("0s/1", "850s/import"), "an imported night beside a watch night shows")
+        put(imported.tables, 2, listOf(night(base + 400, base + 1400, finished = false)))
+        eq(stored(imported.sql), listOf("0s/1"), "a losing watch record of the imported night hides it")
+        put(imported.tables, 2, emptyList())
+        eq(stored(imported.sql), listOf("0s/1", "850s/import"), "without that record it shows again")
+
+        // A record that wakes before its bed time and one of no length.
+        val degenerate = SqlHealth()
+        put(degenerate.tables, 1, listOf(night(base, base + 8 * h)))
+        put(degenerate.tables, 2, listOf(night(base, base)))
+        put(degenerate.tables, 3, listOf(night(base + 4 * h, base + 3 * h)))
+        eq(stored(degenerate.sql), listOf("0s/2", "${4 * h}s/3"), "a record of no length takes its bed time's night; one that wakes early is its own night")
+        put(degenerate.tables, 4, listOf(night(base + 4 * h, base + 5 * h)))
+        eq(stored(degenerate.sql), listOf("0s/2", "${4 * h}s/4"), "a night with the early waker's bed time that overlaps the first night beats both")
+
+        // Random histories on a half-hour grid, so bed times repeat: chains of nights and naps, files
+        // rewritten, emptied and imported over, each pass checked against one pass over every row.
+        val random = java.util.Random(10)
+        var mismatch: String? = null
+        var passes = 0
+        repeat(300) { history ->
+            val s = SqlHealth()
+            val days = 1 + random.nextInt(20)
+            val files = 1 + random.nextInt(ids.size)
+            fun nights(source: Int?): List<SleepRow> {
+                var bed = base + random.nextInt(days * 48) * 1800L
+                return List(if (random.nextInt(8) == 0) 20 + random.nextInt(30) else random.nextInt(6)) {
+                    val length = when (random.nextInt(10)) {
+                        0 -> 0L
+                        1 -> -1800L * (1 + random.nextInt(4))
+                        2 -> 1800L * (1 + random.nextInt(3))
+                        else -> 1800L * (4 + random.nextInt(24))
+                    }
+                    night(bed, bed + length, random.nextInt(4) != 0, source ?: (1 + random.nextInt(2))).also {
+                        // The next record starts within this one more often than not, so chains run on.
+                        bed += 1800L * random.nextInt(maxOf(2L, length * 3 / 2 / 1800).toInt())
+                    }
+                }
+            }
+            repeat(40) { step ->
+                when (random.nextInt(12)) {
+                    0 -> s.tables.importRows(HealthRows(sleep = nights(HealthIngest.SOURCE_IMPORT)), dryRun = false)
+                    1 -> s.tables.deleteImported("2025-01-01", "2027-01-01", dryRun = false)
+                    else -> put(s.tables, random.nextInt(files), nights(null))
+                }
+                passes++
+                if (mismatch == null && stored(s.sql) != onePass(s.sql)) mismatch = "history $history step $step: ${stored(s.sql)} vs ${onePass(s.sql)}"
+            }
+        }
+        eq(mismatch, null, "$passes random passes pick what one pass over every row picks")
     }
 
     private fun sleepDetailsRoundTrip() {
