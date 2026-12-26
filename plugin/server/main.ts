@@ -19,7 +19,7 @@ export function createServer(tools=createTools(call,phone)):McpServer {
     },async args=>{
       try {
         const result=await tools[definition.name](args);
-        return {content:[{type:'text',text:JSON.stringify(result,null,2)}],structuredContent:result};
+        return {content:[{type:'text',text:JSON.stringify(result)}],structuredContent:result};
       } catch(error) {
         return {isError:true,content:[{type:'text',text:`Error executing tool ${definition.name}: ${error instanceof Error?error.message:String(error)}`}]};
       }

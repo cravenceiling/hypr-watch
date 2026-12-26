@@ -132,7 +132,7 @@ test('sleep dates and clock statistics use each session timezone across UTC midn
   assert.deepEqual(result.wake_time_local,{avg:'13:15',std_dev_minutes:60,earliest:'12:15',latest:'14:15'});
   assert.equal(result.weekday_nights_minutes_avg,390);assert.equal(result.weekend_nights_minutes_avg,null);
 });
-test('MCP lists tools and returns the Python dict envelope and error text',async()=>{
+test('MCP lists tools and returns compact JSON with the dict envelope and error text',async()=>{
   const [a,b]=InMemoryTransport.createLinkedPair();
   const tools=createTools(async path=>{if(path==='device/time-sync') throw new Error('Another watch operation is in progress');return {ok:true};},handoff);
   const server=createServer(tools),client=new Client({name:'test',version:'1'});
@@ -140,9 +140,27 @@ test('MCP lists tools and returns the Python dict envelope and error text',async
     await server.connect(a);await client.connect(b);
     const list=await client.listTools();assert.equal(list.tools.length,54);
     const result=await client.callTool({name:'watch_status',arguments:{}});
-    assert.deepEqual(result.structuredContent,{ok:true});assert.deepEqual(result.content,[{type:'text',text:JSON.stringify({ok:true},null,2)}]);
+    assert.deepEqual(result.structuredContent,{ok:true});assert.deepEqual(result.content,[{type:'text',text:'{"ok":true}'}]);
     const error=await client.callTool({name:'sync_watch_time',arguments:{}});assert.equal(error.isError,true);
     assert.deepEqual(error.content,[{type:'text',text:'Error executing tool sync_watch_time: Another watch operation is in progress'}]);
+  } finally {await client.close();await server.close();}
+});
+test('MCP compact replies preserve fixture data and whitespace inside strings',async()=>{
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  let payload:Record<string,unknown>={};
+  const server=createServer(createTools(async()=>payload,handoff)),client=new Client({name:'compact-test',version:'1'});
+  try {
+    await server.connect(a);await client.connect(b);await client.listTools();
+    const nested={notes:[{title:'Café',body:'  two spaces\n"quoted"\t\\',done:false,revision:0}],missing:null,values:[1.5,{},[]]};
+    for(const expected of [{},nested,...cases.filter(c=>!c.error).map(c=>c.result)]) {
+      payload=z.record(z.string(),z.unknown()).parse(expected);
+      const result=await client.callTool({name:'watch_status',arguments:{}});
+      assert.notEqual(result.isError,true);assert.deepEqual(result.structuredContent,expected);
+      assert.deepEqual(result.content,[{type:'text',text:JSON.stringify(expected)}]);
+      const text=z.array(z.object({type:z.literal('text'),text:z.string()})).parse(result.content)[0].text;
+      assert.deepEqual(JSON.parse(text),expected);
+      if(expected===nested) assert.equal(text,'{"notes":[{"title":"Café","body":"  two spaces\\n\\"quoted\\"\\t\\\\","done":false,"revision":0}],"missing":null,"values":[1.5,{},[]]}');
+    }
   } finally {await client.close();await server.close();}
 });
 test('native TypeScript entry point starts over stdio without contacting a phone',async()=>{
