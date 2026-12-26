@@ -206,6 +206,33 @@ for(const mode of ['auto','lan']) {
     assert.equal(saved[0].host,'192.0.2.4');assert.ok(saved[0].last_success_at);
   });
 }
+test('a discovery miss for the paired phone skips searching for 30 seconds',async t=>{
+  let clock=1000;
+  t.mock.method(performance,'now',()=>clock);
+  const paired:Pairing={phone_id:phoneId,phone_name:'Phone',agent_id:agentId,token,spki_sha256_hex:'00'.repeat(32),host:'192.0.2.1',port:8767};
+  let online=false;const searches:unknown[][]=[],attempts:string[]=[];
+  const call=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},usb:async()=>assert.fail('USB must not run'),discover:async(...args)=>{searches.push(args);return [{host:'192.0.2.9',port:8767,phone_id:'other',name:'Other',pairing:false}];},lan:async endpoint=>{
+    attempts.push(endpoint.host);
+    if(!online) throw new LanError('offline','connect',false);
+    return {body:{ok:true},spki:Buffer.alloc(32)};
+  }});
+  const unreachable='The paired phone Phone is unreachable on Wi-Fi. Check that it is on the same network and Allow agents on Wi-Fi is enabled.';
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.deepEqual(searches,[[2000,phoneId]]);
+  clock+=12400;
+  await assert.rejects(call('status'),{message:'The paired phone Phone is unreachable on Wi-Fi. The last Wi-Fi search, 12 s ago, did not find it; the next one runs in 18 s. Check that it is on the same network and Allow agents on Wi-Fi is enabled.'});
+  clock+=17599;
+  await assert.rejects(call('status'),/The last Wi-Fi search, 30 s ago, did not find it; the next one runs in 1 s\./);
+  assert.deepEqual(searches,[[2000,phoneId]]);assert.deepEqual(attempts,['192.0.2.1','192.0.2.1','192.0.2.1']);
+  clock+=1;
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.equal(searches.length,2);
+  online=true;clock+=1000;
+  assert.deepEqual(await call('status'),{ok:true});
+  online=false;
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.equal(searches.length,3);
+});
 test('paired phone unreachable without USB reports Wi-Fi and invalid note IDs never reach transport',async()=>{
   const paired:Pairing={phone_id:phoneId,phone_name:'Phone',agent_id:agentId,token,spki_sha256_hex:'00'.repeat(32),host:'192.0.2.1',port:8767};
   let attempts=0,discoveries=0;

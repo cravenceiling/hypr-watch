@@ -38,9 +38,7 @@ export async function discoverNative(milliseconds=2000,platform:NodeJS.Platform=
   }
   return found;
 }
-let missed:{phone_id:string;until:number}|undefined;
 export async function discover(milliseconds=2000,phoneId?:string):Promise<Candidate[]> {
-  if(phoneId && missed?.phone_id===phoneId && Date.now()<missed.until) return [];
   const bonjour=new Bonjour({},()=>{}),found=new Map<string,Candidate>();
   let finish!:()=>void;
   const complete=new Promise<void>(resolve=>{finish=resolve;});
@@ -58,10 +56,7 @@ export async function discover(milliseconds=2000,phoneId?:string):Promise<Candid
   try { await complete; }
   finally { clearTimeout(timer);clearInterval(query);browser.stop();bonjour.destroy(); }
   // The system responder keeps a cache even when a repeated multicast query gets no answer.
-  const candidates=usable(found.size?[...found.values()]:await discoverNative(milliseconds));
-  // Still try the saved address on every call; only repeat a failed search after 30 seconds.
-  if(phoneId) missed=candidates.some(c=>c.phone_id===phoneId)?undefined:{phone_id:phoneId,until:Date.now()+30000};
-  return candidates;
+  return usable(found.size?[...found.values()]:await discoverNative(milliseconds));
 }
 // IPv4 first: a link-local IPv6 answer has no zone index, so Node can't connect to it.
 function usable(candidates:Candidate[]):Candidate[] {
