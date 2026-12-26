@@ -131,9 +131,11 @@ which never goes back. A run exports the days with rows from files ingested
 after the previous run read that number (every day on the first run, after
 "export all", or once another type is allowed), newest first, and keeps the
 days still to go in the settings table, so an interrupted run resumes, by
-itself 15 minutes after a failure. Records still running (this minute) wait
-for a later run and keep their day pending, and a batch Health Connect rejects
-is halved until the bad records stand alone and are left out. For the last 3
+itself 15 minutes after a failure. That list is saved every 5 seconds and
+when a run ends or fails, so a crash repeats at most those seconds of days.
+Records still running (this minute) wait for a later run and keep their day
+pending, and a batch Health Connect rejects is halved until the bad records
+stand alone and are left out. For the last 3
 days it keeps a CRC-32 per sent record: unchanged records are skipped, and ids
 the day no longer has (a night whose winning record moved) are deleted. For
 every day it keeps a digest of what it sent, so a day that comes back with the

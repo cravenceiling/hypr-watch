@@ -350,6 +350,8 @@ class HealthConnectExport(
         var rejected = 0
         var error: String? = null
         var pendingLeft = 0
+        // Set once the run's days are known; a failed or stopped run saves where it got to.
+        var saveProgress: () -> Unit = {}
         try {
             writer.unavailable()?.let { throw IllegalStateException(it) }
             val granted = writer.granted()
@@ -375,6 +377,12 @@ class HealthConnectExport(
                 digests.clear()
                 saveDigests(digests)
             }
+            saveProgress = {
+                saveDigests(digests)
+                update { it.put("pending", JSONArray(pending)) }
+            }
+            // By the run's clock: one that steps back only saves less often, and a crash then repeats more days, never skips one.
+            var savedAt = started
             for (date in pending.descendingSet().toList()) {
                 // Turned off meanwhile: the remaining days stay pending.
                 if (!state().optBoolean("enabled")) break
@@ -402,28 +410,33 @@ class HealthConnectExport(
                 }
                 var dayRejected = 0
                 for (chunk in plan.write.chunked(CHUNK)) dayRejected += write(chunk, version)
+                val had = date in sent
                 sent[date] = plan.sent
                 while (sent.size > SENT_DAYS) sent.remove(sent.firstKey())
-                saveSent(sent)
-                // Saved with the next day forgotten or when the run ends; one lost to a crash only costs a resend.
+                // An older day is added and trimmed again, which leaves the map as it was.
+                if (had || date in sent) saveSent(sent)
                 digests[date] = digest
                 if (running.isEmpty()) pending.remove(date)
-                update { it.put("pending", JSONArray(pending)) }
+                // A crash repeats the days since the last save; their records are upserts by id, so that costs only time.
+                if (clock() - savedAt >= SAVE_MS) {
+                    saveProgress()
+                    savedAt = clock()
+                }
                 written += plan.write.size - dayRejected
                 rejected += dayRejected
                 deleted += plan.delete.size
                 unchanged += plan.unchanged
                 days++
             }
-            saveDigests(digests)
-            // Skipped days leave pending here, so a long run of them costs one write.
-            update { it.put("pending", JSONArray(pending)) }
+            saveProgress()
         } catch (e: InterruptedException) {
             // shutdown(): not a failure, and the remaining days stay pending.
+            saveProgress()
             Thread.currentThread().interrupt()
             return
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
+            saveProgress()
             pendingLeft = state().optJSONArray("pending")?.length() ?: 0
         } finally {
             running = false
@@ -547,6 +560,7 @@ class HealthConnectExport(
         const val CHUNK = 500
         const val SENT_DAYS = 3
         private const val RETRY_MS = 15 * 60_000L
+        private const val SAVE_MS = 5_000L
         private const val STATE = "health_connect"
         private const val SENT = "health_connect_sent"
         private const val DIGESTS = "health_connect_digests"

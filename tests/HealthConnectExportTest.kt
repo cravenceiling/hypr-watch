@@ -40,6 +40,7 @@ object HealthConnectExportTest {
         exportDates()
         export()
         dayDigests()
+        crashResumes()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -234,6 +235,36 @@ object HealthConnectExportTest {
         eq(fresh.take().size, 20, "every record goes to the new phone")
     }
 
+    private class Crash : Error("the process died")
+
+    /** Progress is saved every few seconds, so a run that dies resumes there: days since are repeated, none skipped. */
+    private fun crashResumes() {
+        val t = SqlHealth().tables
+        val hc = FakeHealthConnect()
+        var now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        val days = List(7) { DAY1 + it * 86_400L }
+        for (d in days) put(t, id(d, 0), HealthRows(minutes = listOf(minute(d + 3600, 30, 20, 70, null), minute(d + 3660, 12, null, 72, null))), now)
+        fun ids(day: Long) = listOf("steps:${day + 3600}", "distance:${day + 3600}", "steps:${day + 3660}", "heart_rate:${day + 3600}")
+        // Each day is one write of 3 seconds; the sixth write never returns.
+        var calls = 0
+        hc.onWrite = {
+            if (++calls == 6) throw Crash()
+            now += 3
+        }
+        eq(runCatching { export.runNow() }.exceptionOrNull()?.message, "the process died", "the run dies on its sixth day")
+        eq(export.status().getInt("pending_days"), 3, "saved after the second and the fourth day, so three days stay pending")
+
+        hc.onWrite = {}
+        hc.take()
+        HealthConnectExport(t, hc) { now * 1000 }.apply { shutdown() }.runNow()
+        eq(hc.take(), ids(days[2]) + ids(days[1]) + ids(days[0]), "the next run repeats the fifth day, done but not saved, and sends the rest")
+        eq(hc.store.keys.sorted(), days.flatMap(::ids).sorted(), "Health Connect holds every record")
+        eq(export.status().getInt("pending_days"), 0, "and nothing stays pending")
+    }
+
     /** Health Connect's version check, and which files a run finds, when the phone's clock steps. */
     private fun clockSteps() {
         val t = SqlHealth().tables
@@ -332,12 +363,14 @@ object HealthConnectExportTest {
         var unavailable: String? = null
         var failWrites = 0
         var reject = emptySet<String>()
+        var onWrite: () -> Unit = {}
 
         override fun unavailable() = unavailable
 
         override fun granted() = granted
 
         override fun write(records: List<HcRecord>, version: Long) {
+            onWrite()
             if (failWrites > 0) {
                 failWrites--
                 throw IOException("Health Connect is limiting writes for now; the rest goes with the next export")
