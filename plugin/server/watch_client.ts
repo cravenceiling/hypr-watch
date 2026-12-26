@@ -60,14 +60,15 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
       });
       else queue.active++;
       try {
-        let reset:LanError|undefined;
+        let reset:LanError|undefined,connectTimeout:number|undefined;
         for(let attempt=0;;attempt++) {
           try {
-            const result=await deps.lan(record,{path:'/api/'+path,method,data,timeout,pin:paired.spki_sha256_hex,token:paired.token,connectTimeout:reset?deadline-performance.now():undefined});
+            connectTimeout=reset?deadline-performance.now():undefined;
+            const result=await deps.lan(record,{path:'/api/'+path,method,data,timeout,pin:paired.spki_sha256_hex,token:paired.token,connectTimeout});
             deps.save({...record,last_success_at:new Date().toISOString()});return result.body;
           } catch(error) {
-            // A retry's connect timeout is only the budget left, so its timeout means the phone stayed busy, not that it went away.
-            if(reset && error instanceof LanError && error.kind==='connect' && errorCode(error)==='ETIMEDOUT') throw reset;
+            // A retry the budget cut short times out because the phone stayed busy, not because it went away.
+            if(reset && connectTimeout!==undefined && connectTimeout<1000 && error instanceof LanError && error.kind==='connect' && errorCode(error)==='ETIMEDOUT') throw reset;
             const gap=Math.min(25*2**attempt,200);
             // A reset means the phone is up but holds this computer's two slots, possibly for another plugin process.
             // A retry needs time for a TLS handshake, so a reset with under 250 ms of budget left is final.

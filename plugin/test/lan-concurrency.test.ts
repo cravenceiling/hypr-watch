@@ -204,3 +204,35 @@ test('a reset late in the budget does not retry into a timeout or release queued
   // The busy retry and the reset left with under 250 ms each reach discovery once; the queued call never does.
   assert.equal(lateAttempts,1);assert.equal(started.length,4);assert.equal(discoveries,2);
 });
+
+test('a retry with most of the budget left that times out releases queued calls',async()=>{
+  let release:()=>void=()=>{};
+  const gate=new Promise<void>(resolve=>{release=resolve;});
+  const timeouts:(number|undefined)[]=[];
+  let discoveries=0;
+  const call=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},discover:async()=>{discoveries++;return [];},lan:async(_endpoint,options)=>{
+    const index=timeouts.push(options.connectTimeout)-1;
+    if(index===0) throw connectError('ECONNRESET');
+    if(index===1) {await gate;return {body:{held:true},spki:Buffer.alloc(32)};}
+    // The phone reset once, then dropped off Wi-Fi.
+    if(index===2) throw connectError('ETIMEDOUT');
+    return {body:{queued:true},spki:Buffer.alloc(32)};
+  }});
+  const start=performance.now();
+  const first=call('status').catch(error=>error),held=call('status'),queued=call('status').catch(error=>error);
+  try {
+    assert.ok(await first instanceof LanError);assert.ok(await queued instanceof LanError);
+    assert.ok(performance.now()-start<1000);
+  } finally {release();}
+  assert.deepEqual(await held,{held:true});
+  assert.ok(timeouts[2]!==undefined && timeouts[2]>=4000,`retry connect timeout ${timeouts[2]} ms`);
+  assert.equal(timeouts.length,3);assert.equal(discoveries,2);
+});
+
+test('a reset after the request went out is never retried',async()=>{
+  let attempts=0,discoveries=0;
+  const lost=new LanError('reply lost','request',true,Object.assign(new Error('reply lost'),{code:'ECONNRESET'}));
+  const call=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},discover:async()=>{discoveries++;return [];},lan:async()=>{attempts++;throw lost;}});
+  await assert.rejects(call('notes','POST',{text:'x'}),error=>error===lost);
+  assert.equal(attempts,1);assert.equal(discoveries,0);
+});
