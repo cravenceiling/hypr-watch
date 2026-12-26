@@ -38,8 +38,12 @@ export async function discoverNative(milliseconds=2000,platform:NodeJS.Platform=
   }
   return found;
 }
-export async function discover(milliseconds=2000):Promise<Candidate[]> {
+let missed:{phone_id:string;until:number}|undefined;
+export async function discover(milliseconds=2000,phoneId?:string):Promise<Candidate[]> {
+  if(phoneId && missed?.phone_id===phoneId && Date.now()<missed.until) return [];
   const bonjour=new Bonjour({},()=>{}),found=new Map<string,Candidate>();
+  let finish!:()=>void;
+  const complete=new Promise<void>(resolve=>{finish=resolve;});
   const browser=bonjour.find({type:'hyprwatch',protocol:'tcp'},service=>{
     if (String(service.txt?.v)!=='1' || typeof service.txt?.id!=='string') return;
     const hosts=service.addresses?.length?service.addresses:[service.referer?.address];
@@ -47,12 +51,17 @@ export async function discover(milliseconds=2000):Promise<Candidate[]> {
       const candidate={host,port:service.port,phone_id:service.txt.id,name:service.name,pairing:String(service.txt.pair)==='1'};
       found.set(JSON.stringify([candidate.phone_id,host,candidate.port]),candidate);
     }
+    if(phoneId===service.txt.id && usable([...found.values()]).some(c=>c.phone_id===phoneId)) finish();
   });
+  const timer=setTimeout(finish,milliseconds);
   const query=setInterval(()=>browser.update(),500);
-  try { await new Promise(resolve=>setTimeout(resolve,milliseconds)); }
-  finally { clearInterval(query);browser.stop();bonjour.destroy(); }
+  try { await complete; }
+  finally { clearTimeout(timer);clearInterval(query);browser.stop();bonjour.destroy(); }
   // The system responder keeps a cache even when a repeated multicast query gets no answer.
-  return usable(found.size?[...found.values()]:await discoverNative(milliseconds));
+  const candidates=usable(found.size?[...found.values()]:await discoverNative(milliseconds));
+  // Still try the saved address on every call; only repeat a failed search after 30 seconds.
+  if(phoneId) missed=candidates.some(c=>c.phone_id===phoneId)?undefined:{phone_id:phoneId,until:Date.now()+30000};
+  return candidates;
 }
 // IPv4 first: a link-local IPv6 answer has no zone index, so Node can't connect to it.
 function usable(candidates:Candidate[]):Candidate[] {

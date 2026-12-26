@@ -32,7 +32,7 @@ export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
   if (!response.ok) throw new Error(typeof payload.error==='string'?payload.error:`HTTP ${response.status}`);
   return payload;
 };
-export type TransportDependencies={pairing:()=>Pairing|null;save:(pairing:Pairing)=>void;discover:()=>Promise<Candidate[]>;lan:typeof lanRequest;usb:ApiCall;usbAvailable:()=>boolean;mode:()=>string};
+export type TransportDependencies={pairing:()=>Pairing|null;save:(pairing:Pairing)=>void;discover:typeof discover;lan:typeof lanRequest;usb:ApiCall;usbAvailable:()=>boolean;mode:()=>string};
 export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall {
   const deps={pairing:readPairing,save:savePairing,discover,lan:lanRequest,usb:usbCall,usbAvailable,mode:()=>process.env.HYPR_WATCH_TRANSPORT??'auto',...overrides};
   return async(path,method='GET',data,timeout=40)=>{
@@ -50,7 +50,7 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
     catch(error) {
       if (!(error instanceof LanError) || error.kind!=='connect' || error.requestWritten) throw error;
       let candidates:Candidate[];
-      try { candidates=await deps.discover(); } catch { candidates=[]; }
+      try { candidates=await deps.discover(2000,paired.phone_id); } catch { candidates=[]; }
       for(const found of candidates.filter(c=>c.phone_id===paired.phone_id)) {
         const updated={...paired,host:found.host,port:found.port};
         try { return await request(updated); }
