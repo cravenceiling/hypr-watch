@@ -62,8 +62,8 @@ private const val HEALTH = 5
 private const val BACKUP = 6
 private const val RESTORE = 7
 
-/** How many times, 300 ms apart, the Activity checks that the service's server is up before it gives up. */
-private const val SERVER_TRIES = 15
+/** How many times, 50 ms apart, the Activity checks that the service's server is up before it gives up: 5.1 s. */
+private const val SERVER_TRIES = 102
 private const val SERVER_ERROR =
     "Hypr Watch could not start its local server on 127.0.0.1:8766. Another app may be using that port. Close that app, then reopen Hypr Watch."
 private const val COARSE_LOCATION = "android.permission.ACCESS_COARSE_LOCATION"
@@ -293,7 +293,7 @@ class NotesActivity : Activity() {
             v.onApplyWindowInsets(withoutKeyboard(insets))
         }
         setContentView(view)
-        Handler(Looper.getMainLooper()).postDelayed({ loadWhenServing(SERVER_TRIES) }, 600)
+        loadWhenServing(SERVER_TRIES)
         if (intent?.action == ACTION_REQUEST_LOCATION && !restored) askLocation()
         if (intent?.action == ACTION_REQUEST_HEALTH && !restored) askHealth()
     }
@@ -307,7 +307,7 @@ class NotesActivity : Activity() {
         when {
             NotesService.serving -> loadPage()
             // A restore keeps the service stopped for as long as its swap takes, so the tries wait for it.
-            tries > 0 || working -> Handler(Looper.getMainLooper()).postDelayed({ loadWhenServing(if (working) tries else tries - 1) }, 300)
+            tries > 0 || working -> Handler(Looper.getMainLooper()).postDelayed({ loadWhenServing(if (working) tries else tries - 1) }, 50)
             else -> loadPage()
         }
     }
