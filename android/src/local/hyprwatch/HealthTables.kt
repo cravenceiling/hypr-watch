@@ -289,10 +289,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
     // pages. Android reads a long result in windows, running the query again for each one; the bound
     // on rowid keeps a version saved meanwhile from shifting the rows between windows.
     override fun versions(after: Long, through: Long): List<FileVersion> =
-        sql.query(
-            "SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE rowid<=?" + if (after == 0L) "" else " AND $ADDED",
-            if (after == 0L) listOf(through.toString()) else listOf(through.toString(), after.toString(), through.toString()),
-        ) { c ->
+        sql.query("SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE ${since(after)}", sinceArgs(after, through)) { c ->
             val out = ArrayList<FileVersion>()
             while (c.next()) out.add(FileVersion(c.string(0), c.long(1), c.long(2), c.long(3)))
             out
@@ -308,20 +305,19 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             out
         }
 
-    /** Every pending id. */
-    fun pendingIds(parserVersion: Int): Set<String> = pendingIds(parserVersion, 0, Long.MAX_VALUE)
-
-    override fun pendingIds(parserVersion: Int, after: Long, through: Long): Set<String> =
-        sql.query(
-            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions WHERE rowid<=?" +
-                (if (after == 0L) "" else " AND $ADDED") + " GROUP BY id_hex) f " +
-                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?",
-            (if (after == 0L) listOf(through) else listOf(through, after, through)).map(Long::toString) + parserVersion.toString(),
-        ) { c ->
+    /** The ids HealthIngest.pending() would return for [versions] and [ingested] with the same arguments, for the equivalence tests. */
+    fun pendingIds(parserVersion: Int, after: Long = 0, through: Long = Long.MAX_VALUE): Set<String> =
+        sql.query(pendingSql(after), sinceArgs(after, through) + parserVersion.toString()) { c ->
             val out = HashSet<String>()
             while (c.next()) out.add(c.string(0))
             out
         }
+
+    /** Every pending id's count, for the equivalence tests. */
+    fun pendingCount(parserVersion: Int): Int = pendingCount(parserVersion, 0, Long.MAX_VALUE)
+
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long): Int =
+        sql.query("SELECT COUNT(*) FROM (${pendingSql(after)})", sinceArgs(after, through) + parserVersion.toString()) { c -> c.next(); c.long(0).toInt() }
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         val size = sql.query("SELECT size FROM health_files WHERE id_hex=? AND crc=?", listOf(idHex, crc.toString())) { c -> if (c.next()) c.long(0) else null }
@@ -614,6 +610,16 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
 
         // Ids with a version in the rowid range bound to its two arguments; id_hex comes before the raw BLOB, so no overflow page is read.
         private const val ADDED = "id_hex IN (SELECT id_hex FROM health_files WHERE rowid>? AND rowid<=?)"
+
+        /** The health_files rows versions(after, through) reads, with [sinceArgs] bound. */
+        private fun since(after: Long) = "rowid<=?" + if (after == 0L) "" else " AND $ADDED"
+
+        private fun sinceArgs(after: Long, through: Long) = (if (after == 0L) listOf(through) else listOf(through, after, through)).map(Long::toString)
+
+        /** HealthIngest.pending()'s rules over those rows: no mark, another version count, or another parser version, bound last. */
+        private fun pendingSql(after: Long) =
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions WHERE ${since(after)} GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
 
         /** True for a row of [table] (aliased [row]) unless a higher-ranked file has a row with the same [key]. */
         private fun latest(table: String, row: String, vararg key: String): String =

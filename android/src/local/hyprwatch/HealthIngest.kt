@@ -136,8 +136,8 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
         /** The marks of at least the ids [versions] returns for the same arguments. */
         fun ingested(after: Long, through: Long): Map<String, IngestMark>
 
-        /** The ids [pending] finds in [versions] and [ingested] for [after] and [through], found in one query. */
-        fun pendingIds(parserVersion: Int, after: Long, through: Long): Set<String>
+        /** How many ids [pending] finds in [versions] and [ingested] for [after] and [through], counted in one query. */
+        fun pendingCount(parserVersion: Int, after: Long, through: Long): Int
 
         fun raw(idHex: String, crc: Long): ByteArray?
 
@@ -273,7 +273,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     /** For GET /api/status: files waiting for ingest and the last ingest failure. */
     fun status(): JSONObject {
         val after = seen
-        return JSONObject().put("pending", store.pendingIds(PARSER_VERSION, after, store.lastSeq()).size)
+        return JSONObject().put("pending", store.pendingCount(PARSER_VERSION, after, store.lastSeq()))
             .put("running", running)
             .put("last_error", lastError ?: JSONObject.NULL).put("last_error_at", lastErrorAt ?: JSONObject.NULL)
     }

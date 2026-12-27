@@ -261,6 +261,37 @@ object HealthTablesTest {
             "SQL matches the reference at another parser version")
         tables.forgetIngested()
         eq(tables.pendingIds(4), (1..9).map { "%02x000000000301".format(it) }.toSet(), "forgetting marks leaves every stored id pending")
+        eq(tables.pendingCount(4), 9, "the count is the size of the set")
+
+        // Random stores, including orphan marks and tied first_seen, must give the reference's pending set.
+        var mismatches = 0
+        for (seed in 1..300) {
+            val r = java.util.Random(seed.toLong())
+            val s = JdbcSql()
+            val t = HealthTables(s)
+            t.create()
+            val parser = 2 + r.nextInt(5)
+            for (n in 0 until r.nextInt(12)) {
+                val id = "%02x000000000301".format(n)
+                val versions = r.nextInt(5)
+                for (v in 0 until versions) {
+                    s.exec("INSERT INTO health_files(id_hex,crc,size,raw,first_seen,last_seen,complete) VALUES (?,?,1,x'00',?,1,?)",
+                        id, v + 1L, 100L + r.nextInt(3), r.nextInt(2))
+                }
+                if (r.nextInt(3) > 0) {
+                    s.exec("INSERT INTO health_ingest(id_hex,crc,parser_version,status,ingested_at,versions) VALUES (?,?,?,'parsed',1,?)",
+                        id, 1L + r.nextInt(5), if (r.nextBoolean()) parser else 2 + r.nextInt(5), if (r.nextBoolean()) versions else r.nextInt(6))
+                }
+            }
+            // Every version, then a random watermark and bound, as the passes after the first read them.
+            val last = t.lastSeq()
+            val after = r.nextInt(last.toInt() + 1).toLong()
+            for ((from, through) in listOf(0L to Long.MAX_VALUE, after to after + r.nextInt((last - after).toInt() + 2))) {
+                val reference = HealthIngest.pending(t.versions(from, through), t.ingested(from, through), parser).map { it[0].idHex }.toSet()
+                if (t.pendingIds(parser, from, through) != reference || t.pendingCount(parser, from, through) != reference.size) mismatches++
+            }
+        }
+        eq(mismatches, 0, "SQL matches HealthIngest.pending() on 300 random stores, with and without a watermark")
     }
 
     /** Every ingest pass and /api/status poll reads versions; those reads and seen() must not touch the rows behind the raw BLOBs. */

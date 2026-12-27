@@ -54,8 +54,7 @@ class MemHealth : TestHealth {
 
     override fun ingested(after: Long, through: Long): Map<String, IngestMark> = HashMap(marks)
 
-    override fun pendingIds(parserVersion: Int, after: Long, through: Long) =
-        HealthIngest.pending(versions(after, through), ingested(after, through), parserVersion).map { it[0].idHex }.toSet()
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long) = HealthIngest.pending(versions(after, through), ingested(after, through), parserVersion).size
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         if (idHex == failRaw) throw IllegalStateException("disk I/O error")
@@ -125,7 +124,7 @@ class SqlHealth(val sql: JdbcSql = JdbcSql(), create: Boolean = true) : TestHeal
 
     override fun ingested(after: Long, through: Long) = tables.ingested(after, through)
 
-    override fun pendingIds(parserVersion: Int, after: Long, through: Long) = tables.pendingIds(parserVersion, after, through)
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long) = tables.pendingCount(parserVersion, after, through)
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         if (idHex == failRaw) throw IllegalStateException("disk I/O error")

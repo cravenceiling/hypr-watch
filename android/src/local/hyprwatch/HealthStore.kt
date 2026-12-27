@@ -113,7 +113,7 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun ingested(after: Long, through: Long): Map<String, IngestMark> = open { tables.ingested(after, through) }
 
-    override fun pendingIds(parserVersion: Int, after: Long, through: Long): Set<String> = open { tables.pendingIds(parserVersion, after, through) }
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long): Int = open { tables.pendingCount(parserVersion, after, through) }
 
     override fun raw(idHex: String, crc: Long): ByteArray? = open { tables.raw(idHex, crc) }
 
