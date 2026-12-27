@@ -579,6 +579,8 @@ class HealthConnectExport(
                 if (date.isNotEmpty()) slots[d] = slot
             }
         }
+        // More days than slots would leave a day with nowhere to go; the older layout was trimmed to these too.
+        while (out.size > SENT_DAYS) out.pollFirstEntry()
         return out
     }
 

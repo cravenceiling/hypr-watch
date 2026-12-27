@@ -45,6 +45,7 @@ object HealthConnectExportTest {
         crashResumes()
         sentSlots()
         upgradeKeepsFingerprints()
+        upgradeSurvivesCrash()
         failedRunSavesProgress()
         failedSentSaveKeepsDay()
         clockSteps()
@@ -341,6 +342,8 @@ object HealthConnectExportTest {
             val j = JSONObject(t.setting(k)!!)
             old.put(j.getString("date"), j.getJSONObject("ids"))
         }
+        // A fourth, older day, which has no slot to move to.
+        old.put("2026-01-01", JSONObject().put("steps:${DAY1 + 60}", 1L))
         s.sql.exec("DELETE FROM settings WHERE key IN ('health_connect_sent_1','health_connect_sent_2')")
         t.setting("health_connect_sent", old.toString())
 
@@ -349,6 +352,47 @@ object HealthConnectExportTest {
         eq(hc.take() to hc.deletes, emptyList<String>() to listOf("steps:${days[4] + 120}"), "the record the newest day lost is deleted, nothing else is sent")
         eq(listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2").map { JSONObject(t.setting(it)!!).getString("date") }.sorted(),
             listOf("2026-01-03", "2026-01-04", "2026-01-05"), "and each day has moved to its own setting")
+    }
+
+    /** A crash while the older setting moves to one setting per day loses no fingerprints, whichever write it hits. */
+    private fun upgradeSurvivesCrash() {
+        for (failAt in 1..3) {
+            val s = SqlHealth()
+            val t = s.tables
+            var sentWrites = -1
+            val source = object : HealthConnectExport.Source by t {
+                override fun setting(key: String, value: String) {
+                    if (key.startsWith("health_connect_sent") && sentWrites >= 0 && ++sentWrites == failAt) throw IOException("database or disk is full")
+                    t.setting(key, value)
+                }
+            }
+            val hc = FakeHealthConnect()
+            val now = DAY1 + 10 * 86_400
+            val export = HealthConnectExport(source, hc) { now * 1000 }
+            export.shutdown()
+            export.setEnabled(true)
+            val days = List(5) { DAY1 + it * 86_400L }
+            fun rows(d: Long, second: Boolean) = HealthRows(minutes = listOfNotNull(minute(d + 60, 5, null, null, null), if (second) minute(d + 120, 6, null, null, null) else null))
+            for (d in days) put(t, id(d, 0), rows(d, true), now)
+            export.runNow()
+            hc.take()
+            val old = JSONObject()
+            for (k in listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2")) {
+                val j = JSONObject(t.setting(k)!!)
+                old.put(j.getString("date"), j.getJSONObject("ids"))
+            }
+            s.sql.exec("DELETE FROM settings WHERE key IN ('health_connect_sent_1','health_connect_sent_2')")
+            t.setting("health_connect_sent", old.toString())
+
+            for (d in days.takeLast(3)) put(t, id(d, 0), rows(d, false), now)
+            sentWrites = 0
+            export.runNow()
+            eq(hc.take() to hc.deletes, emptyList<String>() to emptyList<String>(), "migration write $failAt fails before any day is sent")
+            export.runNow()
+            eq(hc.take() to hc.deletes.sorted(), emptyList<String>() to days.takeLast(3).map { "steps:${it + 120}" }.sorted(),
+                "after migration write $failAt failed, the next run deletes every lost record and sends nothing else")
+            eq(export.status().getInt("pending_days"), 0, "and no day stays pending")
+        }
     }
 
     /** A run that fails or is stopped saves which days it finished, though no timed save came. */
