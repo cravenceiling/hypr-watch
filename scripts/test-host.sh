@@ -4,22 +4,19 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 jdk="${JAVA_BUILD_HOME:-${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")}}"
 source "$root/scripts/kotlin.sh"
 src="$root/android/src/local/hyprwatch"
-# inputs_key ARGS...: one hash over ARGS, the JDK, kotlin.sh and the name and contents of every input file.
-inputs_key(){
- local a files=("$root/scripts/kotlin.sh")
- for a in "$jdk/release" "$@"; do if [[ -f $a ]]; then files+=("$a"); fi; done
- { printf '%s\n' "$jdk" "$@"; sha256sum "${files[@]}"; } | sha256sum
-}
-# compile OUT ARGS...: kotlinc ARGS into OUT, skipped when nothing in inputs_key changed since the last
-# successful compile there. A failed or interrupted compile leaves no stamp.
+# compile OUT ARGS...: kotlinc ARGS into OUT, skipped when the arguments, the JDK, kotlin.sh and the name and
+# contents of every input file match the last successful compile there.
 compile(){
- local out=$1 key; shift
- key=$(inputs_key "$@")
- [[ -f $out/.stamp && $(<"$out/.stamp") == "$key" ]] && return
- rm -rf "$out"; mkdir -p "$out"
- kotlinc -d "$out" "$@"
- # An input edited during the compile leaves no stamp, or reverting the edit would reuse these classes.
- if [[ $(inputs_key "$@") == "$key" ]]; then printf '%s' "$key" >"$out/.stamp"; fi
+ local out=$1 a tmp key touched files=("$root/scripts/kotlin.sh"); shift
+ for a in "$jdk/release" "$@"; do if [[ -f $a ]]; then files+=("$a"); fi; done
+ # A private folder, so two runs at once cannot mix their classes.
+ tmp=$(mktemp -d "$out.XXXXXX"); touch "$tmp/.start"
+ key=$({ printf '%s\n' "$jdk" "$@"; sha256sum "${files[@]}"; } | sha256sum)
+ if [[ -f $out/.stamp && $(<"$out/.stamp") == "$key" ]]; then rm -rf "$tmp"; return; fi
+ kotlinc -d "$tmp" "$@" || { rm -rf "$tmp"; return 1; }
+ # No stamp if an input was touched since the start, even if it was changed back.
+ if touched=$(find "${files[@]}" -cnewer "$tmp/.start") && [[ -z $touched ]]; then printf '%s' "$key" >"$tmp/.stamp"; fi
+ rm -rf "$out"; mv "$tmp" "$out"
 }
 mkdir -p "$root/build/tests"
 if [[ ! -f "$root/build/tests/json.jar" ]]; then
