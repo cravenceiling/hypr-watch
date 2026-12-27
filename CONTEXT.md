@@ -112,7 +112,11 @@ Automatic captures fetch up to
 the automatic capture it joins. A screen unlock capture skips each id on
 today's list that it stored within the last hour (in memory, so a service
 restart fetches again); connect, a user sync and the past list still fetch
-it. HealthIngest runs on a
+it, and a capture that skipped one leaves `last_success_at` as it was. A
+health read whose `to` or `date` is today starts a capture of today's files
+unless a capture succeeded, or a read started one, in the last 15 minutes; a
+running unlock capture then fetches what it skipped. Lowering the `unlock_sync_minutes`
+setting does not make today fresher than that. HealthIngest runs on a
 background thread after each new version. For each id it keeps the rows of the
 newest version that parses, in minute, daily, sleep, manual-sample and workout
 tables. Any new version of an id makes it pending again, even one whose

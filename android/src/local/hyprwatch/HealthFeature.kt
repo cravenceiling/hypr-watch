@@ -78,7 +78,13 @@ class HealthFeature(
             host.route("POST", "/api/health/connect/permission") { JSONObject().put("requested", c.requestPermissions()) }
         }
         for (path in READS) {
-            host.route("GET", path) { r -> reads(path, r.query) ?: throw IllegalArgumentException("Unknown API operation") }
+            host.route("GET", path) { r ->
+                // Unlock captures leave today's files up to an hour old; whoever looks at today gets them fetched.
+                // ISO dates compare as strings; a malformed one is rejected by the read below.
+                val day = r.query["to"] ?: r.query["date"]
+                if (day != null && day >= today().toString() && host.connected) capture.refreshToday(READ_REFRESH_MS)
+                reads(path, r.query) ?: throw IllegalArgumentException("Unknown API operation")
+            }
         }
     }
 
@@ -121,6 +127,9 @@ class HealthFeature(
     }
 
     private companion object {
+        /** A capture that finishes reloads the Health tab, which reads today again; this stops that loop. */
+        const val READ_REFRESH_MS = 15 * 60_000L
+
         val READS = listOf("days", "series", "sleep", "sleep/night", "sleep/scores", "samples", "workouts", "parse-report").map { "/api/health/$it" }
     }
 }

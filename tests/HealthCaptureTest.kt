@@ -180,6 +180,7 @@ object HealthCaptureTest {
         invalidVersions()
         completion()
         unlockRefetch()
+        readRefresh()
 
         println("Health capture lists, versions, reassembly, CRC, timeouts, limits, profile: $assertions assertions passed")
     }
@@ -228,6 +229,7 @@ object HealthCaptureTest {
         check(r.requests() == listOf(a, b), "An unlock within the hour asks for no today file: ${r.requests()}")
         check(r.status("total") == 0 && r.status("deferred") == 0 && r.status("already_stored") == 0 && r.status("errors") == 0, "Skipped ids are not counted as left over")
         check(r.files.stored[a]!!.size == 1 && r.files.stored[b]!!.size == 1, "No new version stored")
+        check(r.status("last_success_at") == 1_000_000L, "A capture that skipped today's files leaves the last success time")
 
         r.now += unlock
         capture(r.capture::start, a, deliver = mapOf(a to body(30)))
@@ -268,6 +270,95 @@ object HealthCaptureTest {
         r.now += unlock
         capture({ r.capture.startIfDue(unlock) }, "", past = a, deliver = mapOf(a to body(1440)))
         check(r.requests().last() == a && r.requests().size == 10 && r.files.isComplete(file(a, body(1440))), "A past id is fetched within the hour")
+    }
+
+    /** Reads of today, a sync joining before today's list, and a damaged today file all fetch past the unlock skip. */
+    private fun readRefresh() {
+        val a = "01020304000301"
+        val read = 15 * 60_000L
+        val r = Rig()
+        r.capture.refreshToday(read)
+        check(r.sent == listOf(TODAY), "A read of today with no capture yet lists today's files")
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        r.capture.onChunk(chunk(1, 1, file(a)))
+        r.now += read - 1
+        r.capture.refreshToday(read)
+        check(r.sent.count { it == TODAY } == 1 && r.status("state") == "idle", "Within 15 minutes a read starts no capture, so a reloading page does not loop")
+
+        r.now += 1
+        check(r.capture.startIfDue(read), "Unlock capture starts")
+        r.capture.onList(1, bytes(a))
+        check(r.requests() == listOf(a), "The unlock skips a")
+        r.capture.refreshToday(read)
+        r.capture.onList(2, ByteArray(0))
+        check(r.requests() == listOf(a, a) && r.status("total") == 1, "A read during an unlock capture fetches what it skipped")
+        r.capture.onChunk(chunk(1, 1, file(a, "0001")))
+        check(r.status("state") == "idle" && r.status("last_success_at") == r.now, "That capture counts as a success")
+
+        r.now += read
+        check(r.capture.startIfDue(read), "Unlock capture starts")
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        check(r.requests().size == 2 && r.status("state") == "idle", "An unlock alone skips a")
+        r.capture.refreshToday(read)
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        check(r.requests() == listOf(a, a, a), "A read after an unlock that skipped starts a capture that fetches")
+        r.capture.onChunk(chunk(1, 1, file(a, "000102")))
+
+        // An unlock capture whose file times out is no fresh fetch: a read right after tries again.
+        r.now += 61 * 60_000L
+        check(r.capture.startIfDue(read), "Unlock capture starts")
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        r.timer.fire()
+        check(r.requests().size == 4 && r.status("state") == "idle" && r.status("errors") == 1, "The stale a timed out")
+        r.capture.refreshToday(read)
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        check(r.requests().size == 5, "A read after a failed capture fetches a")
+        r.timer.fire()
+        r.capture.refreshToday(read)
+        check(r.sent.count { it == TODAY } == 6 && r.status("state") == "idle", "After its own capture fails, a read waits 15 minutes, so a reloading page does not loop")
+        r.now += read
+        r.capture.refreshToday(read)
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        r.capture.onChunk(chunk(1, 1, file(a, "00010203")))
+
+        r.now += read
+        check(r.capture.startIfDue(read), "Unlock capture starts")
+        val joined = r.capture.sync()
+        r.capture.onList(1, bytes(a))
+        check(r.requests() == listOf(a, a, a, a, a, a, a), "A sync that joins before today's list arrives fetches every today id")
+        r.capture.onList(2, ByteArray(0))
+        r.capture.onChunk(chunk(1, 1, file(a, "0001020304")))
+        check(joined.isDone && r.status("state") == "idle", "Joined sync finished")
+
+        // Stored as an invalid version after two bad copies: the next unlock tries again, as before the skip.
+        r.now += read
+        check(r.capture.start(), "Connect capture starts")
+        r.capture.onList(1, bytes(a))
+        r.capture.onList(2, ByteArray(0))
+        val bad = file(a, "000102030405").also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+        r.capture.onChunk(chunk(1, 1, bad))
+        r.capture.onChunk(chunk(1, 1, bad))
+        check(r.requests().size == 9 && r.status("state") == "idle", "Two bad copies end with an invalid version")
+        r.now += read
+        check(r.capture.startIfDue(read), "Unlock capture starts")
+        r.capture.onList(1, bytes(a))
+        check(r.requests().size == 10, "The unlock after an invalid version fetches a again")
+
+        // A connect or unlock that fetched today's files already counts: opening Health right after fetches nothing.
+        val r2 = Rig()
+        check(r2.capture.start(), "Connect capture starts")
+        r2.capture.onList(1, bytes(a))
+        r2.capture.onList(2, ByteArray(0))
+        r2.capture.onChunk(chunk(1, 1, file(a)))
+        r2.now += read - 1
+        r2.capture.refreshToday(read)
+        check(r2.sent.count { it == TODAY } == 1 && r2.status("state") == "idle", "A read within 15 minutes of a successful capture starts none")
     }
 
     private fun profile() {

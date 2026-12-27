@@ -36,7 +36,8 @@ import kotlin.math.roundToInt
  * One fetched from today's list (8/1) may still grow, so a past id without a complete version is
  * fetched once more. A screen unlock capture skips a today id stored within [TODAY_REFETCH_MS]:
  * today's files keep growing, and refetching each whole on every unlock stored a new version
- * each time. Connect, user syncs and the past list still fetch every id.
+ * each time. Connect, user syncs, [refreshToday] and the past list still fetch every id, and a
+ * capture that skipped one does not count as a success.
  */
 class HealthCapture(
     private val files: Files,
@@ -102,8 +103,9 @@ class HealthCapture(
         val deferred = ArrayDeque<ByteArray>()
         var full = false
 
-        /** Started by [startIfDue]: today ids stored within [TODAY_REFETCH_MS] wait in [deferred] for a user sync. */
+        /** Started by [startIfDue]: today ids stored within [TODAY_REFETCH_MS] wait in [recent]. */
         var unlock = false
+        val recent = ArrayList<ByteArray>()
         var timeouts = 0
         var transfer: Transfer? = null
 
@@ -125,6 +127,9 @@ class HealthCapture(
 
     /** Hex id -> when a version of it was last stored from today's list (8/1). */
     private val todayStoredAt = HashMap<String, Long>()
+
+    /** When [refreshToday] last started or widened a capture; it and [lastSuccessAt] bound the next one, even after a failure. */
+    private var todayAt = 0L
 
     private enum class Outcome { STORED, FAILED, OVERSIZED }
 
@@ -170,6 +175,7 @@ class HealthCapture(
         if (run == null && !start()) throw IOException(lastError)
         val r = run!!
         r.full = true
+        fetchRecent(r)
         r.queue.addAll(r.deferred)
         targeted.addAll(r.deferred.map { hex(it) })
         r.deferred.clear()
@@ -183,6 +189,26 @@ class HealthCapture(
         if (startedAt != 0L && clock() - startedAt < intervalMs || !start()) return false
         run!!.unlock = true
         return true
+    }
+
+    /**
+     * A read that includes today: fetches today's files unless a capture fetched all of them or
+     * this started one within [intervalMs]. A running unlock capture fetches the ids it skipped.
+     */
+    @Synchronized
+    fun refreshToday(intervalMs: Long) {
+        val r = run
+        if (r != null) return fetchRecent(r)
+        if (clock() - maxOf(todayAt, lastSuccessAt) >= intervalMs && start()) todayAt = clock()
+    }
+
+    private fun fetchRecent(r: Run) {
+        if (!r.unlock) return
+        r.unlock = false
+        todayAt = clock()
+        r.queue.addAll(r.recent)
+        targeted.addAll(r.recent.map { hex(it) })
+        r.recent.clear()
     }
 
     /** 8/1 (today) or 8/2 (past) reply: N concatenated 7-byte file ids. */
@@ -220,7 +246,7 @@ class HealthCapture(
                         // Listed again, so its ack was lost or never sent. Sent between files.
                         unacked.addLast(id)
                     }
-                    sub == 1 && r.unlock && !r.full && hex(id) in todayStoredAt -> r.deferred.addLast(id)
+                    sub == 1 && r.unlock && hex(id) in todayStoredAt -> r.recent.add(id)
                     !r.full && total >= MAX_FETCHES_PER_RUN -> {
                         r.deferred.addLast(id)
                         deferred++
@@ -355,6 +381,7 @@ class HealthCapture(
         }
         error("Health file $key $why twice; stored as an invalid version")
         val failure = store(r, t.id, crc32(data, data.size), data)
+        todayStoredAt.remove(key)
         if (failure != null) {
             error(failure)
             results[key] = Outcome.FAILED
@@ -454,7 +481,7 @@ class HealthCapture(
         stopTimer()
         val r = run!!
         run = null
-        if (runErrors == 0) lastSuccessAt = clock()
+        if (runErrors == 0 && r.recent.isEmpty()) lastSuccessAt = clock()
         r.completion.complete(status().put("file_ids", JSONArray(results.filterValues { it == Outcome.STORED }.keys)))
         log("Health sync finished: ${results.values.count { it == Outcome.STORED }} fetched ($stored new), ${results.values.count { it == Outcome.FAILED }} failed, $known already stored, $deferred left for the next sync")
     }
