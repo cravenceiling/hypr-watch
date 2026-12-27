@@ -54,6 +54,9 @@ object NotesIdleTest {
             before = reads.get()
             sync.fresh()
             check(reads.get() == before) { "a second API read within 15 s read the watch again" }
+            age("readAt", 16)
+            sync.fresh()
+            check(reads.get() - before == 1) { "an API read 16 s after the last read did not read the watch" }
 
             // A phone-side batch with the screen off keeps the 15 s cycle until it is done.
             age("askedAt", 120)
