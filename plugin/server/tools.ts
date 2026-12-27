@@ -24,12 +24,18 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
       if(query!==null && typeof query!=='string') throw new Error('query must be text.');
       if(typeof limit!=='number' || !Number.isInteger(limit) || limit<1 || limit>200) throw new Error('limit must be an integer from 1 to 200.');
       if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
-      const all=(await call('notes')).notes,needle=query?.toLowerCase();
+      const all=(await call('notes')).notes;
       if(!Array.isArray(all)) throw new Error('The phone did not return a note list.');
-      const matching=needle?all.filter(n=>[n.title,n.body,n.watch_title].some(field=>typeof field==='string' && field.toLowerCase().includes(needle))):all;
-      const notes=matching.slice(offset,offset+limit),next=offset+notes.length,has_more=next<matching.length;
+      // Compatibility forms (full-width letters, ligatures) and accents fold away, so "cafe" finds "Café".
+      const fold=(text:string)=>text.normalize('NFKC').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+      const words=fold(query??'').split(/\s+/).filter(Boolean);
+      const matching=words.length?all.filter(n=>{const text=fold([n.title,n.body,n.watch_title].filter(field=>typeof field==='string').join('\n'));return words.every(word=>text.includes(word));}):all;
+      // Bodies reach 20,000 characters, so a page by count alone can still flood the context.
+      const page=matching.slice(offset,offset+limit),notes:unknown[]=[];let size=0;
+      for(const note of page) {size+=JSON.stringify(note).length;if(notes.length && size>100000) break;notes.push(note);}
+      const next=offset+notes.length,has_more=next<matching.length,cut=notes.length<page.length;
       return {total:matching.length,has_more,next_offset:has_more?next:null,
-        ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}. Call list_notes with offset ${next}${needle?' and the same query':''} for the next page.`}),notes};
+        ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}.${cut?` The page stopped near 100,000 characters before reaching limit ${limit}.`:''} Call list_notes with offset ${next}${words.length?' and the same query':''} for the next page.`}),notes};
     },
     create_note:async(a:Record<string,unknown>)=>{
       const data:Record<string,unknown>={title:a.title,body:a.body??'',watch_enabled:a.send_to_watch??false};

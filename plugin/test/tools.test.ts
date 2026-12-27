@@ -95,6 +95,36 @@ test('list_notes returns one page in phone order with total, has_more and a case
   assert.deepEqual(await tools.list_notes({query:'zanzibar'}),{total:0,has_more:false,next_offset:null,notes:[]});
   assert.deepEqual(calls,Array.from({length:10},()=>['notes']));
 });
+test('list_notes stops a page near 100,000 characters but always returns at least one note',async()=>{
+  const big=Array.from({length:10},(_,i)=>({id:`big-${i}`,title:`Big ${i}`,body:'x'.repeat(20000),watch_title:'',done:false,watch_enabled:false,watch_fingerprint:null,watch_state:'not_sent',updated_at:10-i,watch_id:null}));
+  assert.equal(JSON.stringify(big[0]).length,20174);
+  const tools=createTools(async()=>({notes:structuredClone(big)}),handoff);
+  assert.deepEqual(await tools.list_notes({}),{total:10,has_more:true,next_offset:4,more:'Showing notes 1 to 4 of 10. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 4 for the next page.',notes:big.slice(0,4)});
+  assert.deepEqual(await tools.list_notes({offset:4,query:'big'}),{total:10,has_more:true,next_offset:8,more:'Showing notes 5 to 8 of 10. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 8 and the same query for the next page.',notes:big.slice(4,8)});
+  assert.deepEqual(await tools.list_notes({offset:8}),{total:10,has_more:false,next_offset:null,notes:big.slice(8)});
+  assert.deepEqual(await tools.list_notes({limit:3}),{total:10,has_more:true,next_offset:3,more:'Showing notes 1 to 3 of 10. Call list_notes with offset 3 for the next page.',notes:big.slice(0,3)});
+  const huge=[{id:'huge',title:'Huge',body:'y'.repeat(150000)},{id:'small',title:'Small',body:''}];
+  const one=createTools(async()=>({notes:structuredClone(huge)}),handoff);
+  assert.deepEqual(await one.list_notes({}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
+  assert.deepEqual(await one.list_notes({offset:1}),{total:2,has_more:false,next_offset:null,notes:[huge[1]]});
+});
+test('list_notes search ignores accents, compatibility forms and blank queries, and needs every word',async()=>{
+  const notes=[{id:'a',title:'Café list',body:'',watch_title:''},{id:'b',title:'Shopping: list',body:'',watch_title:''},{id:'c',title:'Shopping',body:'eggs',watch_title:''},
+    {id:'d',title:'ﬁle cabinet',body:'',watch_title:''},{id:'e',title:'Errands',body:'Shopping',watch_title:'List'},{id:'f',title:'ＭＩＬＫ',body:'',watch_title:''}];
+  const tools=createTools(async()=>({notes:structuredClone(notes)}),handoff);
+  const ids=async(query:unknown)=>{const result=await tools.list_notes({query});assert.ok(Array.isArray(result.notes));return [result.total,result.notes.map(n=>z.object({id:z.string()}).parse(n).id)];};
+  assert.deepEqual(await ids('cafe'),[1,['a']]);
+  assert.deepEqual(await ids('CAFÉ'),[1,['a']]);
+  assert.deepEqual(await ids('cafe\u0301'),[1,['a']]);
+  assert.deepEqual(await ids('file'),[1,['d']]);
+  assert.deepEqual(await ids('milk'),[1,['f']]);
+  assert.deepEqual(await ids('ｍｉｌｋ'),[1,['f']]);
+  assert.deepEqual(await ids('shopping list'),[2,['b','e']]);
+  assert.deepEqual(await ids('  shopping   eggs '),[1,['c']]);
+  assert.deepEqual(await ids('shopping milk'),[0,[]]);
+  assert.deepEqual(await ids('   '),[6,['a','b','c','d','e','f']]);
+  assert.deepEqual(await ids(null),[6,['a','b','c','d','e','f']]);
+});
 test('list_notes schema and handler reject bad paging and query arguments before calling the phone',async()=>{
   const definition=definitions.find(d=>d.name==='list_notes');assert.ok(definition);
   assert.deepEqual(definition.inputSchema.parse({}),{query:null,limit:50,offset:0});
