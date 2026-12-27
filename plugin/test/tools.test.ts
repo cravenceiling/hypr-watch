@@ -110,7 +110,8 @@ test('list_notes stops a page near 100,000 characters but always returns at leas
 });
 test('list_notes search ignores accents, compatibility forms and blank queries, and needs every word',async()=>{
   const notes=[{id:'a',title:'Café list',body:'',watch_title:''},{id:'b',title:'Shopping: list',body:'',watch_title:''},{id:'c',title:'Shopping',body:'eggs',watch_title:''},
-    {id:'d',title:'ﬁle cabinet',body:'',watch_title:''},{id:'e',title:'Errands',body:'Shopping',watch_title:'List'},{id:'f',title:'ＭＩＬＫ',body:'',watch_title:''}];
+    {id:'d',title:'ﬁle cabinet',body:'',watch_title:''},{id:'e',title:'Errands',body:'Shopping',watch_title:'List'},{id:'f',title:'ＭＩＬＫ',body:'',watch_title:''},
+    {id:'g',title:'かっこう',body:'',watch_title:''},{id:'h',title:'がっこう',body:'',watch_title:''},{id:'i',title:'कि',body:'',watch_title:''}];
   const tools=createTools(async()=>({notes:structuredClone(notes)}),handoff);
   const ids=async(query:unknown)=>{const result=await tools.list_notes({query});assert.ok(Array.isArray(result.notes));return [result.total,result.notes.map(n=>z.object({id:z.string()}).parse(n).id)];};
   assert.deepEqual(await ids('cafe'),[1,['a']]);
@@ -122,8 +123,13 @@ test('list_notes search ignores accents, compatibility forms and blank queries, 
   assert.deepEqual(await ids('shopping list'),[2,['b','e']]);
   assert.deepEqual(await ids('  shopping   eggs '),[1,['c']]);
   assert.deepEqual(await ids('shopping milk'),[0,[]]);
-  assert.deepEqual(await ids('   '),[6,['a','b','c','d','e','f']]);
-  assert.deepEqual(await ids(null),[6,['a','b','c','d','e','f']]);
+  assert.deepEqual(await ids('かっこう'),[1,['g']]);
+  assert.deepEqual(await ids('がっこう'),[1,['h']]);
+  assert.deepEqual(await ids('か\u3099っこう'),[1,['h']]);
+  assert.deepEqual(await ids('कि'),[1,['i']]);
+  assert.deepEqual(await ids('का'),[0,[]]);
+  assert.deepEqual(await ids('   '),[9,['a','b','c','d','e','f','g','h','i']]);
+  assert.deepEqual(await ids(null),[9,['a','b','c','d','e','f','g','h','i']]);
 });
 test('list_notes schema and handler reject bad paging and query arguments before calling the phone',async()=>{
   const definition=definitions.find(d=>d.name==='list_notes');assert.ok(definition);

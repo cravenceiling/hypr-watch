@@ -26,8 +26,9 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
       if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
       const all=(await call('notes')).notes;
       if(!Array.isArray(all)) throw new Error('The phone did not return a note list.');
-      // Compatibility forms (full-width letters, ligatures) and accents fold away, so "cafe" finds "Café".
-      const fold=(text:string)=>text.normalize('NFKC').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+      // Compatibility forms (full-width letters, ligatures) and Latin accents fold away, so "cafe" finds "Café".
+      // Only U+0300-U+036F: other marks, such as kana voicing and Devanagari vowel signs, change the word.
+      const fold=(text:string)=>text.normalize('NFKC').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
       const words=fold(query??'').split(/\s+/).filter(Boolean);
       const matching=words.length?all.filter(n=>{const text=fold([n.title,n.body,n.watch_title].filter(field=>typeof field==='string').join('\n'));return words.every(word=>text.includes(word));}):all;
       // Bodies reach 20,000 characters, so a page by count alone can still flood the context.
