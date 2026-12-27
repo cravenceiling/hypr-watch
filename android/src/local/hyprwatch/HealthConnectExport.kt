@@ -396,6 +396,8 @@ class HealthConnectExport(
             }
             val slots = HashMap<String, Int>()
             val sent = sentDays(slots)
+            // Days read from the older layout move to their own settings now, the first key last, so a crash midway loses none.
+            for (date in sent.keys.filter { it !in slots }) saveSent(sent, slots, date)
             val digests = digests()
             var digestsChanged = false
             var pendingChanged = false
@@ -437,18 +439,20 @@ class HealthConnectExport(
                 var dayRejected = 0
                 for (chunk in plan.write.chunked(CHUNK)) dayRejected += write(chunk, version)
                 sent[date] = plan.sent
+                val left = ArrayList<Map.Entry<String, Map<String, Long>>>()
+                while (sent.size > SENT_DAYS) left.add(sent.pollFirstEntry()!!)
+                // An older day is added and trimmed again, which leaves every slot as it was.
+                if (date in sent) saveSent(sent, slots, date)
+                // Done only once its fingerprints are saved, so a failed save keeps the day pending.
                 if (running.isEmpty()) pendingChanged = pending.remove(date) || pendingChanged
                 // The fingerprints cover the newest days. A day leaving them keeps a digest of them, unless it
                 // is still pending and so may be half written. One lost to a crash only costs a resend.
-                while (sent.size > SENT_DAYS) {
-                    val (old, ids) = sent.pollFirstEntry()!!
+                for ((old, ids) in left) {
                     if (old !in pending) {
                         digests[old] = HealthConnectMap.digest(ids)
                         digestsChanged = true
                     }
                 }
-                // An older day is added and trimmed again, which leaves every slot as it was.
-                if (date in sent) saveSent(sent, slots, date)
                 // A crash repeats the days since the last save; their records are upserts by id, so that costs only time.
                 if (clock() - savedAt >= SAVE_MS) {
                     saveProgress()
@@ -567,19 +571,22 @@ class HealthConnectExport(
         for ((slot, key) in SENT_KEYS.withIndex()) {
             val j = JSONObject(source.setting(key) ?: "{}")
             val date = j.optString("date")
-            if (date.isEmpty()) continue
-            val ids = j.getJSONObject("ids")
-            out[date] = ids.keys().asSequence().associateWith { ids.getLong(it) }
-            slots[date] = slot
+            // Older versions kept every fingerprinted day in the first key, as date to ids, with no "date".
+            val days = if (date.isEmpty()) j else JSONObject().put(date, j.getJSONObject("ids"))
+            for (d in days.keys()) {
+                val ids = days.getJSONObject(d)
+                out[d] = ids.keys().asSequence().associateWith { ids.getLong(it) }
+                if (date.isNotEmpty()) slots[d] = slot
+            }
         }
         return out
     }
 
-    /** Writes [date]'s fingerprints to its slot, or to one a day trimmed from [sent] left. */
+    /** Writes [date]'s fingerprints to its slot, or to the last free one: the first key may still hold the older layout. */
     private fun saveSent(sent: Map<String, Map<String, Long>>, slots: MutableMap<String, Int>, date: String) {
         slots.keys.retainAll(sent.keys)
         val ids = sent[date] ?: return
-        val slot = slots.getOrPut(date) { SENT_KEYS.indices.first { it !in slots.values } }
+        val slot = slots.getOrPut(date) { SENT_KEYS.indices.last { it !in slots.values } }
         source.setting(SENT_KEYS[slot], JSONObject().put("date", date).put("ids", JSONObject(ids)).toString())
     }
 
@@ -604,8 +611,7 @@ class HealthConnectExport(
 
         /**
          * One setting per fingerprinted day, so a run rewrites only the days it changed (normally
-         * today). The first is where older versions kept every day; a slot counts only when it names
-         * its day, so that value is overwritten by the first day saved.
+         * today). The first is where older versions kept every day; sentDays reads that layout too.
          */
         private val SENT_KEYS = listOf(SENT, "${SENT}_1", "${SENT}_2")
         private const val DIGESTS = "health_connect_digests"

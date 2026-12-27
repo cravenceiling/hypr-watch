@@ -43,6 +43,8 @@ object HealthConnectExportTest {
         halfWrittenDay()
         crashResumes()
         sentSlots()
+        upgradeKeepsFingerprints()
+        failedRunSavesProgress()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -298,26 +300,74 @@ object HealthConnectExportTest {
         val export = HealthConnectExport(source, hc) { now * 1000 }
         export.shutdown()
         export.setEnabled(true)
-        // What an older version kept: every fingerprinted day in one setting.
-        t.setting("health_connect_sent", "{\"2026-01-05\":{\"steps:1\":1}}")
         fun day(k: Int, steps: Int) = put(t, id(DAY1 + k * 86_400L, 0), HealthRows(minutes = listOf(minute(DAY1 + k * 86_400L + 60, steps, null, null, null))), now)
         for (k in 0..4) day(k, 10)
         export.runNow()
         eq(hc.take().size, 5, "first run: one record a day")
-        eq(JSONObject(t.setting("health_connect_sent")!!).getString("date"), "2026-01-05", "the old value is overwritten by the newest day")
-        eq(writes.filter { it.startsWith("health_connect_sent") }, listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2"), "the three newest days, one setting each")
+        eq(writes.filter { it.startsWith("health_connect_sent") }, listOf("health_connect_sent_2", "health_connect_sent_1", "health_connect_sent"), "the three newest days, one setting each")
 
         writes.clear()
         day(4, 11)
         export.runNow()
         eq(hc.take(), listOf("steps:${DAY1 + 4 * 86_400 + 60}"), "the newest day changes")
-        eq(writes, listOf("health_connect", "health_connect_sent", "health_connect", "health_connect"), "only its setting is rewritten, the digests not at all")
+        eq(writes, listOf("health_connect", "health_connect_sent_2", "health_connect", "health_connect"), "only its setting is rewritten, the digests not at all")
 
         writes.clear()
         day(5, 10)
         export.runNow()
-        eq(writes.filter { it != "health_connect" }, listOf("health_connect_sent_2", "health_connect_digests"), "a new day takes the oldest one's setting, which leaves for a digest")
-        eq(JSONObject(t.setting("health_connect_sent_2")!!).getString("date"), "2026-01-06", "holding the new day")
+        eq(writes.filter { it != "health_connect" }, listOf("health_connect_sent", "health_connect_digests"), "a new day takes the oldest one's setting, which leaves for a digest")
+        eq(JSONObject(t.setting("health_connect_sent")!!).getString("date"), "2026-01-06", "holding the new day")
+    }
+
+    /** The first run after an update reads the fingerprints the older version kept in one setting. */
+    private fun upgradeKeepsFingerprints() {
+        val s = SqlHealth()
+        val t = s.tables
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        val days = List(5) { DAY1 + it * 86_400L }
+        fun rows(d: Long, second: Boolean) = HealthRows(minutes = listOfNotNull(minute(d + 60, 5, null, null, null), if (second) minute(d + 120, 6, null, null, null) else null))
+        for (d in days) put(t, id(d, 0), rows(d, true), now)
+        export.runNow()
+        eq(hc.take().size, 10, "first run: two records a day")
+        // The older layout: one setting, date to fingerprints.
+        val old = JSONObject()
+        for (k in listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2")) {
+            val j = JSONObject(t.setting(k)!!)
+            old.put(j.getString("date"), j.getJSONObject("ids"))
+        }
+        s.sql.exec("DELETE FROM settings WHERE key IN ('health_connect_sent_1','health_connect_sent_2')")
+        t.setting("health_connect_sent", old.toString())
+
+        put(t, id(days[4], 0), rows(days[4], false), now)
+        export.runNow()
+        eq(hc.take() to hc.deletes, emptyList<String>() to listOf("steps:${days[4] + 120}"), "the record the newest day lost is deleted, nothing else is sent")
+        eq(listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2").map { JSONObject(t.setting(it)!!).getString("date") }.sorted(),
+            listOf("2026-01-03", "2026-01-04", "2026-01-05"), "and each day has moved to its own setting")
+    }
+
+    /** A run that fails or is stopped saves which days it finished, though no timed save came. */
+    private fun failedRunSavesProgress() {
+        val t = SqlHealth().tables
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        for (k in 0..3) put(t, id(DAY1 + k * 86_400L, 0), HealthRows(minutes = listOf(minute(DAY1 + k * 86_400L + 60, 5, null, null, null))), now)
+        var calls = 0
+        hc.onWrite = { if (++calls == 3) throw IOException("Health Connect is limiting writes for now; the rest goes with the next export") }
+        export.runNow()
+        eq(export.status().getInt("pending_days"), 2, "a failed run keeps only the two days it did not finish")
+
+        calls = 0
+        hc.onWrite = { if (++calls == 2) throw InterruptedException() }
+        export.runNow()
+        Thread.interrupted()
+        eq(export.status().getInt("pending_days"), 1, "a stopped run too")
     }
 
     private class Crash : Error("the process died")
