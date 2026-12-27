@@ -40,7 +40,9 @@ object HealthConnectExportTest {
         exportDates()
         export()
         dayDigests()
+        halfWrittenDay()
         crashResumes()
+        sentSlots()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -140,6 +142,10 @@ object HealthConnectExportTest {
         val noSpo2 = HealthConnectMap.plan(listOf(steps, spo2), first.sent, all - HcType.OXYGEN_SATURATION, false)
         eq(noSpo2.write.size to noSpo2.delete, 0 to emptyList<String>(), "a type no longer allowed is neither sent nor deleted")
         eq(noSpo2.sent.keys.toList(), listOf("steps:$DAY1"), "and not remembered, so it goes once allowed again")
+        val sent = mapOf("steps:1" to 10L, "spo2:1" to 20L)
+        eq(HealthConnectMap.digest(sent), HealthConnectMap.digest(mapOf("spo2:1" to 20L, "steps:1" to 10L)), "a digest ignores the order")
+        check(HealthConnectMap.digest(sent) != HealthConnectMap.digest(mapOf("steps:1" to 10L, "spo2:1" to 21L)), "and changes with a fingerprint")
+        check(HealthConnectMap.digest(sent) != HealthConnectMap.digest(mapOf("steps:1" to 10L, "spo2:2" to 20L)), "and with an id")
     }
 
     private fun id(time: Long, subtype: Int, type: HealthFileType = HealthFileType.ACTIVITY) = HealthFileId(time, 0, 1, type, subtype, HealthDetailType.DETAILS).toHex()
@@ -174,8 +180,8 @@ object HealthConnectExportTest {
         export.setEnabled(true)
         // Five days: the two oldest are past the days whose record fingerprints are kept.
         val days = List(5) { DAY1 + it * 86_400L }
-        fun rows(day: Long, steps: Int, second: Boolean = true) =
-            HealthRows(minutes = listOfNotNull(minute(day + 3600, steps, 20, 70, null), if (second) minute(day + 3660, 12, null, 72, null) else null))
+        fun rows(day: Long, steps: Int, second: Boolean = true, hr: Int = 70, tz: Int = 0) =
+            HealthRows(minutes = listOfNotNull(minute(day + 3600, steps, 20, hr, null, tz), if (second) minute(day + 3660, 12, null, 72, null, tz) else null))
         fun ingestAll(rowsOf: (Int, Long) -> HealthRows = { _, d -> rows(d, 30) }) {
             now += 60
             days.forEachIndexed { i, d -> put(t, id(d, 0), rowsOf(i, d), now) }
@@ -215,13 +221,27 @@ object HealthConnectExportTest {
         hc.granted = HcType.entries.toSet() - HcType.OXYGEN_SATURATION
         export.runNow()
         eq(hc.take(), ids(days[1]) + ids(DAY1), "a type allowed again sends the days whose records are not fingerprinted")
+        // Every type refused (Health Connect may delete the data with the permissions), then allowed again.
+        hc.granted = emptySet()
+        export.runNow()
+        hc.granted = HcType.entries.toSet() - HcType.OXYGEN_SATURATION
+        export.runNow()
+        eq(hc.take(), ids(days[1]) + ids(DAY1), "every type allowed again after none sends the days past the fingerprints")
+
+        // A heart rate reading changes on one old day, a time zone on another: each goes whole.
+        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30, hr = if (i == 1) 71 else 70, tz = if (i == 0) 3600 else 0) }
+        export.runNow()
+        eq(hc.take(), ids(days[1]) + ids(DAY1), "a changed heart rate or time zone sends its day")
+        eq(hc.store["heart_rate:${days[1] + 3600}"]?.second, HcHeartRate(days[1] + 3600, days[1] + 3661, 0, listOf(HcBpm(days[1] + 3600, 71), HcBpm(days[1] + 3660, 72))), "with the new reading")
+        eq(hc.store["steps:${DAY1 + 3600}"]?.second, HcSteps(DAY1 + 3600, DAY1 + 3660, 3600, 31), "and the new offset")
+        fun finalRows(i: Int, d: Long, second: Boolean = true) = rows(d, if (i == 0) 31 else if (i == 4) 33 else 30, second, hr = if (i == 1) 71 else 70, tz = if (i == 0) 3600 else 0)
 
         // A run that fails after deleting leaves the day unmatched, so the old records coming back are written.
-        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30, second = i != 4) }
+        ingestAll { i, d -> finalRows(i, d, second = i != 4) }
         hc.failWrites = 1
         export.runNow()
         eq(hc.deletes.takeLast(1) to export.status().getInt("pending_days"), listOf("steps:${days[4] + 3660}") to 5, "the record deleted, the write failed, every day still pending")
-        ingestAll { i, d -> rows(d, if (i == 0) 31 else if (i == 4) 33 else 30) }
+        ingestAll { i, d -> finalRows(i, d) }
         export.runNow()
         eq(hc.take(), listOf("steps:${days[4] + 3660}"), "the deleted record is written again")
         check("steps:${days[4] + 3660}" in hc.store, "and Health Connect holds it")
@@ -233,6 +253,71 @@ object HealthConnectExportTest {
         again.shutdown()
         again.runNow()
         eq(fresh.take().size, 20, "every record goes to the new phone")
+    }
+
+    /** A day past the fingerprints whose write fails halfway loses its digest, so its old values coming back are written. */
+    private fun halfWrittenDay() {
+        val t = SqlHealth().tables
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        // Three newer days fill the fingerprints; the oldest day has 600 minutes of steps, two writes.
+        fun old(steps: Int) = HealthRows(minutes = List(600) { minute(DAY1 + 60L * it, steps, null, null, null) })
+        put(t, id(DAY1, 0), old(10), now)
+        for (k in 1..3) put(t, id(DAY1 + k * 86_400L, 0), HealthRows(minutes = listOf(minute(DAY1 + k * 86_400L + 60, 5, null, null, null))), now)
+        export.runNow()
+        eq(hc.take().size, 603, "first run: every record")
+
+        put(t, id(DAY1, 0), old(11), now)
+        var calls = 0
+        hc.onWrite = { if (++calls == 2) throw IOException("Health Connect is limiting writes for now; the rest goes with the next export") }
+        export.runNow()
+        eq(hc.take().size to export.status().getInt("pending_days"), 500 to 1, "the first 500 written at 11 steps, the rest failed, the day pending")
+
+        hc.onWrite = {}
+        put(t, id(DAY1, 0), old(10), now)
+        export.runNow()
+        eq(hc.take().size, 600, "the old values coming back are written")
+        check(hc.store.values.map { it.second }.filterIsInstance<HcSteps>().filter { it.start < DAY1 + 86_400 }.all { it.count == 10 }, "and Health Connect holds them")
+    }
+
+    /** Each fingerprinted day has its own setting, so a run rewrites only the days it changed. */
+    private fun sentSlots() {
+        val t = SqlHealth().tables
+        val writes = ArrayList<String>()
+        val source = object : HealthConnectExport.Source by t {
+            override fun setting(key: String, value: String) {
+                writes.add(key)
+                t.setting(key, value)
+            }
+        }
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(source, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        // What an older version kept: every fingerprinted day in one setting.
+        t.setting("health_connect_sent", "{\"2026-01-05\":{\"steps:1\":1}}")
+        fun day(k: Int, steps: Int) = put(t, id(DAY1 + k * 86_400L, 0), HealthRows(minutes = listOf(minute(DAY1 + k * 86_400L + 60, steps, null, null, null))), now)
+        for (k in 0..4) day(k, 10)
+        export.runNow()
+        eq(hc.take().size, 5, "first run: one record a day")
+        eq(JSONObject(t.setting("health_connect_sent")!!).getString("date"), "2026-01-05", "the old value is overwritten by the newest day")
+        eq(writes.filter { it.startsWith("health_connect_sent") }, listOf("health_connect_sent", "health_connect_sent_1", "health_connect_sent_2"), "the three newest days, one setting each")
+
+        writes.clear()
+        day(4, 11)
+        export.runNow()
+        eq(hc.take(), listOf("steps:${DAY1 + 4 * 86_400 + 60}"), "the newest day changes")
+        eq(writes, listOf("health_connect", "health_connect_sent", "health_connect", "health_connect"), "only its setting is rewritten, the digests not at all")
+
+        writes.clear()
+        day(5, 10)
+        export.runNow()
+        eq(writes.filter { it != "health_connect" }, listOf("health_connect_sent_2", "health_connect_digests"), "a new day takes the oldest one's setting, which leaves for a digest")
+        eq(JSONObject(t.setting("health_connect_sent_2")!!).getString("date"), "2026-01-06", "holding the new day")
     }
 
     private class Crash : Error("the process died")
@@ -519,6 +604,7 @@ object HealthConnectExportTest {
         eq(export.status().getString("last_error"), "Allow Hypr Watch to write to Health Connect", "no type allowed")
         export.setEnabled(false)
         eq(runCatching { export.exportNow(false) }.exceptionOrNull()?.message, "Turn on the Health Connect export first", "export now needs the export on")
-        eq(health.sql.rows("SELECT key FROM settings WHERE key LIKE 'health%' ORDER BY key"), listOf("health_connect", "health_connect_digests", "health_connect_sent"), "state lives in three settings")
+        eq(health.sql.rows("SELECT key FROM settings WHERE key LIKE 'health%' ORDER BY key"), listOf("health_connect", "health_connect_digests", "health_connect_sent", "health_connect_sent_1", "health_connect_sent_2"),
+            "state lives in five settings")
     }
 }

@@ -135,12 +135,13 @@ itself 15 minutes after a failure. That list is saved every 5 seconds and
 when a run ends or fails, so a crash repeats at most those seconds of days.
 Records still running (this minute) wait for a later run and keep their day
 pending, and a batch Health Connect rejects is halved until the bad records
-stand alone and are left out. For the last 3
-days it keeps a CRC-32 per sent record: unchanged records are skipped, and ids
-the day no longer has (a night whose winning record moved) are deleted. For
-every day it keeps a digest of what it sent, so a day that comes back with the
-same records (a re-ingest after a parser change) is skipped whole; "export
-all", a type allowed again and a restore drop the digests.
+stand alone and are left out. For the last 3 days it keeps a CRC-32 per sent
+record, one setting per day so a run rewrites only the days it changed:
+unchanged records are skipped, and ids the day no longer has (a night whose
+winning record moved) are deleted. A day leaving those 3 keeps one digest of
+its fingerprints, so an older day that comes back with the same records (a
+re-ingest after a parser change) is skipped whole; "export all", a type
+allowed again and a restore drop the digests.
 HealthConnectWriter builds the framework records and waits for each call; its
 errors never quote values. A call that throws at once counts as a rejected
 record only for IllegalArgumentException; anything else fails the run, which
