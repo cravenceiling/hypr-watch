@@ -3,6 +3,7 @@ package local.hyprwatch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.format.DateTimeParseException
 
 /**
  * Health files (8/1, 8/2, 8/3 and channel 5), the user profile (8/0) and the /api/health routes.
@@ -80,9 +81,14 @@ class HealthFeature(
         for (path in READS) {
             host.route("GET", path) { r ->
                 // Unlock captures leave today's files up to an hour old; whoever looks at today gets them fetched.
-                // ISO dates compare as strings; a malformed one is rejected by the read below.
-                val day = r.query["to"] ?: r.query["date"]
-                if (day != null && day >= today().toString() && host.connected) capture.refreshToday(READ_REFRESH_MS)
+                val day = (r.query["to"] ?: r.query["date"])?.let {
+                    try {
+                        LocalDate.parse(it)
+                    } catch (e: DateTimeParseException) {
+                        null
+                    }
+                }
+                if (day != null && !day.isBefore(today()) && host.connected) capture.refreshToday(READ_REFRESH_MS)
                 reads(path, r.query) ?: throw IllegalArgumentException("Unknown API operation")
             }
         }

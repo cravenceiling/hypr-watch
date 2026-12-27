@@ -306,6 +306,9 @@ object FeaturesTest {
         r2.watch.connected = true
         r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-23")
         check(r2.take().isEmpty(), "A read of past days starts no capture")
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=9999")
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-99")
+        check(r2.take().isEmpty(), "A malformed date starts no capture")
         r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-24")
         check(r2.take() == listOf(HealthCaptureTest.TODAY), "A read that includes today lists today's files")
         fresh.capture.onList(1, ByteArray(0))

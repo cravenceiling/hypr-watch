@@ -11,7 +11,7 @@ function rig() {
   const $ = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
       hidden: true, dataset: {}, textContent: '', disabled: false,
-      classList: { toggle() {} }, addEventListener() {},
+      classList: { toggle() {} }, addEventListener() {}, setAttribute() {},
       querySelector() { return $(id + '-span'); },
     });
     return nodes.get(id);
@@ -156,4 +156,40 @@ test('pending files without an active worker do not keep polling every second', 
   r.state.status.health.ingest.running = false;
   await r.advance(3000);
   assert.equal(r.statusCalls(), 1);
+});
+
+test('a Health load that starts a capture of today follows it and reloads once it ends', async () => {
+  const r = rig();
+  const server = { watch: { state: 'connected' }, health: { state: 'idle', ingest: { pending: 0 } } };
+  let reads = 0;
+  let statusCalls = 0;
+  r.context.fetch = async (url) => {
+    let data = {};
+    if (url === '/api/status') {
+      statusCalls++;
+      data = { ...JSON.parse(JSON.stringify(server)), sync: r.state.sync };
+    } else if (url.startsWith('/api/health/days')) {
+      // The phone starts a capture of today's files for the first read only; its guard skips the reload's.
+      if (++reads === 1) server.health.state = 'listing';
+    }
+    return { status: 200, ok: true, json: async () => data };
+  };
+  Object.assign(r.context, { rangeDates: () => ['2026-12-25', '2026-12-26'], seriesBucket: () => 15, renderHealth() {} });
+  Object.assign(r.context.health, { seq: 0, range: 2, data: null });
+  r.context.view.current = 'health';
+  vm.runInContext(source.slice(source.indexOf('async function loadHealth('), source.indexOf('function renderHealth(')), r.context);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  await r.context.loadHealth();
+  await settle();
+  assert.equal(r.state.status.health.state, 'listing', 'the load reads the status and sees the capture it started');
+  server.health.state = 'idle';
+  await r.advance(1000);
+  await settle();
+  assert.equal(reads, 2, 'the end of that capture reloads Health once');
+  const calls = statusCalls;
+  await r.advance(30000);
+  await settle();
+  assert.equal(reads, 2, 'the reload starts no capture, so nothing reloads again');
+  assert.equal(statusCalls, calls, 'and the 1 s poll stops');
 });

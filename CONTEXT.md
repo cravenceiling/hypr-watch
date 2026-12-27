@@ -112,7 +112,8 @@ Automatic captures fetch up to
 the automatic capture it joins. A screen unlock capture skips each id on
 today's list that it stored within the last hour (in memory, so a service
 restart fetches again); connect, a user sync and the past list still fetch
-it, and a capture that skipped one leaves `last_success_at` as it was. A
+it. A clean capture that skipped one leaves `last_success_at` as it was and
+clears `last_error`. A
 health read whose `to` or `date` is today starts a capture of today's files
 unless a capture succeeded, or a read started one, in the last 15 minutes; a
 running unlock capture then fetches what it skipped. Lowering the `unlock_sync_minutes`

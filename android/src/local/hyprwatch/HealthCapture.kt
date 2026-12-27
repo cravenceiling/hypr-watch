@@ -482,6 +482,8 @@ class HealthCapture(
         val r = run!!
         run = null
         if (runErrors == 0 && r.recent.isEmpty()) lastSuccessAt = clock()
+        // A clean capture that skipped today's files is no full success, but it does end the last failure.
+        if (runErrors == 0 && r.recent.isNotEmpty()) lastError = ""
         r.completion.complete(status().put("file_ids", JSONArray(results.filterValues { it == Outcome.STORED }.keys)))
         log("Health sync finished: ${results.values.count { it == Outcome.STORED }} fetched ($stored new), ${results.values.count { it == Outcome.FAILED }} failed, $known already stored, $deferred left for the next sync")
     }

@@ -265,6 +265,7 @@ object HealthCaptureTest {
         r.now += unlock
         capture({ r.capture.startIfDue(unlock) }, a + c, deliver = mapOf(c to body(135)))
         check(r.requests() == listOf(a, b, a, a, b, a, b, c, c) && r.files.latest(c) == hex(file(c, body(135))), "The unlock after a drop fetches the file again")
+        check(r.status("last_error") == "" && r.status("last_success_at") != r.now, "That clean capture skipped a: it clears the drop's error but is no full success")
 
         // Day end: the past list asks for a once more even within the hour, and that version is complete.
         r.now += unlock
