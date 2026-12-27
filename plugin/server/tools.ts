@@ -11,13 +11,26 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
   const now=new Date();return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
 }):Record<string,Handler> {
   const routes:Record<string,[string,string?]>={
-    watch_status:['status'],list_notes:['notes'],read_watch_reminders:['watch/reminders'],sync_watch:['sync','POST'],
+    watch_status:['status'],read_watch_reminders:['watch/reminders'],sync_watch:['sync','POST'],
     device_status:['device'],find_phone_stop:['device/find-phone/stop','POST'],sync_watch_time:['device/time-sync','POST'],weather_get:['weather'],weather_refresh:['weather/refresh','POST'],music_status:['music'],get_sleep_schedule:['alarms/sleep-mode'],get_watch_settings:['watch-settings'],get_live_heart_rate:['heart-rate/live'],get_favourite_contacts:['contacts'],get_quick_replies:['quick-replies'],get_health_profile:['health/profile'],get_notification_settings:['notifications'],
   };
   const tools:Record<string,Handler>={...createInsights(call,today)};
   for(const [name,[path,method='GET']] of Object.entries(routes)) tools[name]=()=>call(path,method,method==='GET'?undefined:{});
   Object.assign(tools,{
     connect_watch:()=>handoff.takeOver(),disconnect_watch:()=>handoff.release(),
+    // The phone returns every note with its body: thousands of notes outgrow an agent's context, so the reply is one page.
+    list_notes:async(a:Record<string,unknown>)=>{
+      const query=a.query??null,limit=a.limit??50,offset=a.offset??0;
+      if(query!==null && typeof query!=='string') throw new Error('query must be text.');
+      if(typeof limit!=='number' || !Number.isInteger(limit) || limit<1 || limit>200) throw new Error('limit must be an integer from 1 to 200.');
+      if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
+      const all=(await call('notes')).notes,needle=query?.toLowerCase();
+      if(!Array.isArray(all)) throw new Error('The phone did not return a note list.');
+      const matching=needle?all.filter(n=>[n.title,n.body,n.watch_title].some(field=>typeof field==='string' && field.toLowerCase().includes(needle))):all;
+      const notes=matching.slice(offset,offset+limit),next=offset+notes.length,has_more=next<matching.length;
+      return {total:matching.length,has_more,next_offset:has_more?next:null,
+        ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}. Call list_notes with offset ${next}${needle?' and the same query':''} for the next page.`}),notes};
+    },
     create_note:async(a:Record<string,unknown>)=>{
       const data:Record<string,unknown>={title:a.title,body:a.body??'',watch_enabled:a.send_to_watch??false};
       if(a.watch_title) data.watch_title=a.watch_title;return call('notes','POST',data);
