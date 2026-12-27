@@ -46,6 +46,7 @@ object HealthConnectExportTest {
         sentSlots()
         upgradeKeepsFingerprints()
         failedRunSavesProgress()
+        failedSentSaveKeepsDay()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -369,6 +370,31 @@ object HealthConnectExportTest {
         export.runNow()
         Thread.interrupted()
         eq(export.status().getInt("pending_days"), 1, "a stopped run too")
+    }
+
+    /** A day leaves the pending list only once its fingerprints are saved. */
+    private fun failedSentSaveKeepsDay() {
+        val t = SqlHealth().tables
+        var fail = true
+        val source = object : HealthConnectExport.Source by t {
+            override fun setting(key: String, value: String) {
+                if (fail && key.startsWith("health_connect_sent")) throw IOException("database or disk is full")
+                t.setting(key, value)
+            }
+        }
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(source, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        put(t, id(DAY1, 0), HealthRows(minutes = listOf(minute(DAY1 + 60, 5, null, null, null))), now)
+        export.runNow()
+        eq(export.status().getInt("pending_days"), 1, "the day whose fingerprints failed to save stays pending")
+
+        fail = false
+        hc.take()
+        export.runNow()
+        eq(hc.take() to export.status().getInt("pending_days"), listOf("steps:${DAY1 + 60}") to 0, "and the next run sends it again")
     }
 
     private class Crash : Error("the process died")
