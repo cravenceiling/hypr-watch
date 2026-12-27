@@ -48,22 +48,23 @@ object HealthTablesTest {
         // Version 9: no hour totals; the upgrade leaves them empty, and chunks build them from the minutes already stored.
         val v9 = SqlHealth()
         v9.sql.exec("DROP TABLE health_minute_hours")
-        v9.sql.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps,heart_rate) VALUES (3600,-1,'1970-01-01',0,5,60),(3600,7,'1970-01-01',0,6,70)," +
-            "(90000,-1,'1970-01-02',0,7,80),(5270400,7,'1970-03-03',0,1,90)")
+        v9.sql.exec("INSERT INTO health_minutes(time,file_rank,date,tz_offset,steps,heart_rate) VALUES (90000,-1,'1970-01-02',0,5,60),(90000,7,'1970-01-02',0,6,70)," +
+            "(93600,7,'1970-01-02',0,7,80),(5270400,7,'1970-03-03',0,1,90)")
         v9.tables.upgrade(9)
         eq(shape(v9.sql), expected, "version 9 upgrades to the current schema")
         fun hr() = HealthApi(v9).route("GET", "/api/health/series?metric=heart_rate&from=1970-01-01&to=1970-03-03&bucket=60")!!.getJSONArray("points").toString()
-        val points = "[{\"t\":3600,\"value\":70},{\"t\":90000,\"value\":80},{\"t\":5270400,\"value\":90}]"
+        val points = "[{\"t\":90000,\"value\":70},{\"t\":93600,\"value\":80},{\"t\":5270400,\"value\":90}]"
         eq(v9.sql.rows("SELECT count(*) FROM health_minute_hours") to v9.tables.minuteHours("1970-01-01", "1970-03-03"), listOf("0") to null,
             "the upgrade builds no totals, so reads sum the minutes")
         eq(hr(), points, "before the build, the series sums the minutes")
+        // 1970-01-03 to 1970-03-03, so the last day left to build is the oldest day with minutes.
         eq(v9.tables.buildPendingMinuteHours(), true, "the first chunk builds the newest 60 days")
         eq(v9.tables.minuteHours("1970-01-02", "1970-03-03") to v9.tables.minuteHours("1970-01-03", "1970-03-03")!!.map { it.date },
             null to listOf("1970-03-03"), "a range is read from the totals only once all of it is built")
         eq(hr(), points, "a partly built range sums the minutes")
         eq(listOf(v9.tables.buildPendingMinuteHours(), v9.tables.buildPendingMinuteHours(), v9.tables.buildPendingMinuteHours()), listOf(true, false, false),
-            "the second chunk builds the rest, the third finds nothing left")
-        eq(v9.tables.minuteHours("1970-01-01", "1970-03-03")!!.map { it.date }, listOf("1970-01-01", "1970-01-02", "1970-03-03"), "every day is built")
+            "the second chunk builds the oldest day, the third finds nothing left")
+        eq(v9.tables.minuteHours("1970-01-01", "1970-03-03")!!.map { it.date }, listOf("1970-01-02", "1970-01-02", "1970-03-03"), "every day is built, two hours of Jan 2 and one of Mar 3")
         eq(hr(), points, "the totals hold the minutes stored before, the watch row over the imported one")
         eq(v9.sql.rows("SELECT count(*) FROM settings WHERE key='minute_hours_unbuilt'"), listOf("0"), "a finished build leaves no marker")
 
@@ -355,9 +356,11 @@ object HealthTablesTest {
         val offsets = listOf(-36_000, -12_600, -3600, 0, 3600, 19_800, 20_700, 34_200, 50_400)
         val ids = List(10) { HealthFileId(hot[rnd.nextInt(hot.size)], offsets[rnd.nextInt(offsets.size)] / 900, 3, HealthFileType.ACTIVITY, 0, HealthDetailType.DETAILS) }
         fun v(lo: Int, n: Int) = if (rnd.nextInt(5) == 0) null else lo + rnd.nextInt(n)
-        // On a 10-minute grid around a hot day, so files and imports often share times.
+        // On a 10-minute grid, half around a hot day so files and imports often share times, half anywhere
+        // so most days have minutes and the build's marker often falls on one.
         fun rows(tz: () -> Int) = List(rnd.nextInt(80)) {
-            MinuteRow(hot[rnd.nextInt(hot.size)] + (rnd.nextInt(72 * 6) - 36 * 6) * 600L, tz(), v(0, 200), v(0, 9), v(0, 150), v(40, 140), v(85, 16), v(0, 121))
+            val time = if (rnd.nextBoolean()) hot[rnd.nextInt(hot.size)] + (rnd.nextInt(72 * 6) - 36 * 6) * 600L else first + rnd.nextInt(200 * 144) * 600L
+            MinuteRow(time, tz(), v(0, 200), v(0, 9), v(0, 150), v(40, 140), v(85, 16), v(0, 121))
         }.distinctBy { it.time }
         var usedTotals = 0
         var chunks = 0
@@ -389,7 +392,7 @@ object HealthTablesTest {
             }
             val unbuilt = store.sql.rows("SELECT value FROM settings WHERE key='minute_hours_unbuilt'").firstOrNull()?.let(LocalDate::parse)?.coerceAtMost(firstDate.plusDays(205))
             val ranges = listOf(firstDate to firstDate.plusDays(205)) + List(3) { firstDate.plusDays(rnd.nextInt(200).toLong()).let { it to it.plusDays(rnd.nextInt(70).toLong()) } } +
-                listOfNotNull(unbuilt?.let { it.plusDays(1) to it.plusDays(30) }, unbuilt?.let { it.minusDays(1) to it.plusDays(1) })
+                listOfNotNull(unbuilt?.let { it.plusDays(1) to it.plusDays(30) }, unbuilt?.let { it to it.plusDays(30) }, unbuilt?.let { it.minusDays(1) to it.plusDays(1) })
             for ((from, to) in ranges) {
                 if (store.tables.minuteHours(from.toString(), to.toString()) != null) usedTotals++
                 val paths = listOf("/api/health/days?from=$from&to=$to") +

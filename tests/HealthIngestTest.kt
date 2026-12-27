@@ -650,11 +650,15 @@ object HealthIngestTest {
         ingest.shutdown()
     }
 
-    /** Each chunk of the totals build is its own task on the ingest thread, so a sync queued during one runs before the next. */
+    /**
+     * Each chunk of the totals build is its own task on the ingest thread, so a sync queued during one
+     * runs before the next; a failed chunk ends the chain, and the next pass starts it again.
+     */
     private fun totalsInChunks() {
         val events = java.util.Collections.synchronizedList(ArrayList<String>())
         val go = java.util.concurrent.Semaphore(0)
         var left = 3
+        var chunks = 0
         val ingest = HealthIngest(object : HealthIngest.Store {
             override fun versions() = emptyList<FileVersion>().also { events.add("pass") }
 
@@ -668,18 +672,24 @@ object HealthIngestTest {
 
             override fun buildPendingMinuteHours(): Boolean {
                 go.acquire()
+                if (++chunks == 2) {
+                    events.add("failed chunk")
+                    throw IllegalStateException("disk I/O error")
+                }
                 events.add("chunk")
                 return --left > 0
             }
         })
         ingest.buildTotals()
-        repeat(3) {
+        repeat(4) {
             val sync = ingest.sync(emptySet())
             go.release()
             sync.get()
         }
+        eq(events, listOf("chunk", "pass", "failed chunk", "pass", "chunk", "pass", "chunk", "pass"),
+            "syncs run between the chunks of the totals build; the pass after a failed chunk resumes it, and it stops when none are left")
+        eq(ingest.status().getString("last_error"), "Ingest failed: disk I/O error", "a failed chunk shows in the status")
         ingest.shutdown()
-        eq(events, listOf("chunk", "pass", "chunk", "pass", "chunk", "pass"), "syncs run between the chunks of the totals build, which stops when none are left")
     }
 
     private fun syncScope(make: () -> TestHealth) {

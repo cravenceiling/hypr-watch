@@ -185,13 +185,29 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     /**
      * Builds the totals a schema upgrade left to build, one chunk per task, so passes and syncs queued
      * meanwhile run between chunks and a file save waits for one chunk at most. A process death resumes
-     * at the next start.
+     * at the next start, a failed chunk at the next pass.
      */
     fun buildTotals() {
-        submit { if (!stopped && store.buildPendingMinuteHours()) buildTotals() }
+        submit {
+            val more = try {
+                !stopped && store.buildPendingMinuteHours()
+            } catch (e: Exception) {
+                totalsFailed = true
+                throw e
+            }
+            if (more) buildTotals()
+        }
     }
 
+    // Set when a chunk of the totals build fails, which ends its chain of tasks; read and reset by the next pass.
+    @Volatile
+    private var totalsFailed = false
+
     private fun passed(ingested: Int) {
+        if (totalsFailed) {
+            totalsFailed = false
+            buildTotals()
+        }
         if (unreported.addAndGet(ingested) > 0 && !queued.get()) {
             unreported.set(0)
             onIngested?.invoke()
