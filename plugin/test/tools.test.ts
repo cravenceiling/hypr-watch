@@ -13,7 +13,7 @@ import { dateRange,date,iso } from '../server/validate.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer } from '../server/main.ts';
+import { createServer,page } from '../server/main.ts';
 
 const caseSchema=z.object({tool:z.string(),arguments:z.record(z.string(),z.unknown()),today:z.string(),calls:z.array(z.object({path:z.string(),method:z.string(),data:z.unknown(),result:z.record(z.string(),z.unknown()).optional(),error:z.string().optional()})),result:z.unknown().optional(),error:z.string().optional()});
 const cases=z.array(caseSchema).parse(JSON.parse(readFileSync(new URL('./tool-cases.json',import.meta.url),'utf8')));
@@ -160,4 +160,83 @@ test('sleep detail and score tools validate dates and preserve API results',asyn
   assert.deepEqual(calls,['health/sleep/night?date=2026-01-02','health/sleep/scores?from=2026-01-01&to=2026-01-07']);
   await assert.rejects(tools.health_sleep_night({date:'2026-02-30'}));
   await assert.rejects(tools.health_sleep_scores({start_date:'2026-01-07',end_date:'2026-01-01'}));
+});
+
+test('health_sleep leaves out stages and health_sleep_scores leaves out factors unless asked',async()=>{
+  const sessions=[{bed_time:100,wakeup_time:200,total_minutes:470,stages:[{start:100,kind:'deep',minutes:12}]},{bed_time:300,wakeup_time:400,total_minutes:30,nap:true,stages:[]}];
+  const nights=[{date:'2026-01-01',score:{total:85,band:'Excellent',factors:[{key:'deep',points:24}]},total_minutes:470},{date:'2026-01-02',score:null,total_minutes:null}];
+  const calls:string[]=[];
+  const tools=createTools(async path=>{calls.push(path);return path.startsWith('health/sleep/scores')?{nights:structuredClone(nights)}:{sessions:structuredClone(sessions)};},handoff);
+  const range={start_date:'2026-01-01',end_date:'2026-01-02'};
+  assert.deepEqual(await tools.health_sleep(range),{sessions:[{bed_time:100,wakeup_time:200,total_minutes:470},{bed_time:300,wakeup_time:400,total_minutes:30,nap:true}]});
+  assert.deepEqual(await tools.health_sleep({...range,include_stages:false}),{sessions:[{bed_time:100,wakeup_time:200,total_minutes:470},{bed_time:300,wakeup_time:400,total_minutes:30,nap:true}]});
+  assert.deepEqual(await tools.health_sleep({...range,include_stages:true}),{sessions});
+  assert.deepEqual(await tools.health_sleep_scores(range),{nights:[{date:'2026-01-01',score:{total:85,band:'Excellent'},total_minutes:470},{date:'2026-01-02',score:null,total_minutes:null}]});
+  assert.deepEqual(await tools.health_sleep_scores({...range,include_factors:true}),{nights});
+  assert.deepEqual(calls,[...Array.from({length:3},()=>'health/sleep?from=2026-01-01&to=2026-01-02'),...Array.from({length:2},()=>'health/sleep/scores?from=2026-01-01&to=2026-01-02')]);
+  const strict=createTools(async()=>assert.fail('invalid flags must not call the phone'),handoff);
+  await assert.rejects(strict.health_sleep({...range,include_stages:'yes'}),/include_stages must be true or false/);
+  await assert.rejects(strict.health_sleep_scores({...range,include_factors:1}),/include_factors must be true or false/);
+  for(const [tool,flag] of [['health_sleep','include_stages'],['health_sleep_scores','include_factors']]) {
+    const definition=definitions.find(d=>d.name===tool);assert.ok(definition);
+    assert.deepEqual(definition.inputSchema.parse(range),{...range,[flag]:false,offset:0});
+    assert.equal(definition.inputSchema.safeParse({...range,[flag]:'yes'}).success,false);
+  }
+});
+test('health range replies over 40,000 characters come in pages that cover every item once',()=>{
+  const days=Array.from({length:100},(_,i)=>({date:`d${String(i).padStart(3,'0')}`,note:'x'.repeat(1000)}));
+  assert.equal(JSON.stringify({days},null,2).length,105218);
+  const first=page('health_days',{start_date:'2026-01-01',end_date:'2026-04-10'},{days});
+  assert.deepEqual(Object.keys(first),['total','has_more','next_offset','more','days']);
+  assert.deepEqual(first,{total:100,has_more:true,next_offset:37,more:'Showing days 1 to 37 of 100. Call health_days with the same arguments and offset 37 for the next page, or use a shorter range.',days:days.slice(0,37)});
+  assert.equal(JSON.stringify(first,null,2).length,39139);
+  assert.deepEqual(page('health_days',{offset:37},{days}),{total:100,has_more:true,next_offset:74,more:'Showing days 38 to 74 of 100. Call health_days with the same arguments and offset 74 for the next page, or use a shorter range.',days:days.slice(37,74)});
+  assert.deepEqual(page('health_days',{offset:74},{days}),{total:100,has_more:false,next_offset:null,days:days.slice(74)});
+  assert.deepEqual(page('health_days',{offset:99},{days}),{total:100,has_more:false,next_offset:null,days:[days[99]]});
+  assert.deepEqual(page('health_days',{offset:100},{days}),{total:100,has_more:false,next_offset:null,days:[]});
+  assert.deepEqual(page('health_days',{offset:5000},{days}),{total:100,has_more:false,next_offset:null,days:[]});
+  const series={metric:'steps',bucket:15,points:Array.from({length:3000},(_,i)=>({t:1000+i,value:i}))};
+  const seen:unknown[]=[];let offset=0;const offsets=[];
+  for(;;) {
+    const reply=page('health_series',{offset},series);assert.ok(JSON.stringify(reply,null,2).length<=40000);
+    assert.equal(reply.metric,'steps');assert.equal(reply.bucket,15);assert.ok(Array.isArray(reply.points));seen.push(...reply.points);
+    offsets.push(reply.next_offset);if(!reply.has_more) break;offset=z.number().parse(reply.next_offset);
+  }
+  assert.deepEqual(offsets,[752,1492,2228,2964,null]);assert.deepEqual(seen,series.points);
+  const huge={sessions:[{bed_time:1,note:'y'.repeat(60000)},{bed_time:2}]};
+  assert.deepEqual(page('health_sleep',{},huge),{total:2,has_more:true,next_offset:1,more:'Showing sessions 1 to 1 of 2. Call health_sleep with the same arguments and offset 1 for the next page, or use a shorter range.',sessions:[huge.sessions[0]]});
+  assert.deepEqual(page('health_sleep',{offset:1},huge),{total:2,has_more:false,next_offset:null,sessions:[{bed_time:2}]});
+  assert.throws(()=>page('health_days',{offset:-1},{days}),/offset must be an integer of 0 or more/);
+  assert.throws(()=>page('health_days',{offset:1.5},{days}),/offset must be an integer of 0 or more/);
+});
+test('health replies under 40,000 characters, other tools and replies without the list come back unchanged',()=>{
+  const small={days:[{date:'2026-01-01',steps:9000}]},edge={days:[{date:'2026-01-01',note:'x'.repeat(39924)}]};
+  assert.equal(JSON.stringify(edge,null,2).length,40000);
+  assert.equal(page('health_days',{},small),small);assert.equal(page('health_days',{offset:0},edge),edge);
+  const over={days:[{date:'2026-01-01',note:'x'.repeat(39925)}]};
+  assert.deepEqual(page('health_days',{},over),{total:1,has_more:false,next_offset:null,days:over.days});
+  assert.deepEqual(page('health_days',{offset:1},small),{total:1,has_more:false,next_offset:null,days:[]});
+  const big={notes:Array.from({length:100},()=>({body:'x'.repeat(1000)}))};
+  assert.equal(page('list_notes',{offset:3},big),big);
+  for(const name of ['health_sleep','health_samples','health_workouts','health_sleep_scores','health_series']) assert.deepEqual(page(name,{offset:2},{}),{});
+});
+test('MCP health tools page large replies, reject a negative offset and leave small replies as before',async()=>{
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const sessions=Array.from({length:60},(_,i)=>({bed_time:i,stages:Array.from({length:40},(_,k)=>({start:k,kind:'light',minutes:12}))}));
+  const server=createServer(createTools(async path=>path.startsWith('health/workouts')?{workouts:[{sport:'walking'}]}:{sessions:structuredClone(sessions)},handoff)),client=new Client({name:'test',version:'1'});
+  const body=(result:unknown)=>z.object({content:z.array(z.object({type:z.literal('text'),text:z.string()}))}).parse(result).content[0].text;
+  try {
+    await server.connect(a);await client.connect(b);const range={start_date:'2026-01-01',end_date:'2026-03-01'};
+    const small=await client.callTool({name:'health_workouts',arguments:range});
+    assert.deepEqual(small.structuredContent,{workouts:[{sport:'walking'}]});assert.equal(body(small),JSON.stringify({workouts:[{sport:'walking'}]},null,2));
+    const bare=await client.callTool({name:'health_sleep',arguments:range});
+    assert.deepEqual(bare.structuredContent,{sessions:sessions.map(s=>({bed_time:s.bed_time}))});
+    const full=await client.callTool({name:'health_sleep',arguments:{...range,include_stages:true}});
+    assert.equal(body(full).length,38712);
+    assert.deepEqual(full.structuredContent,{total:60,has_more:true,next_offset:10,more:'Showing sessions 1 to 10 of 60. Call health_sleep with the same arguments and offset 10 for the next page, or use a shorter range.',sessions:sessions.slice(0,10)});
+    assert.deepEqual(JSON.parse(body(full)),full.structuredContent);
+    const last=await client.callTool({name:'health_sleep',arguments:{...range,include_stages:true,offset:55}});
+    assert.deepEqual(last.structuredContent,{total:60,has_more:false,next_offset:null,sessions:sessions.slice(55)});
+    const negative=await client.callTool({name:'health_sleep',arguments:{...range,offset:-1}});assert.equal(negative.isError,true);
+  } finally {await client.close();await server.close();}
 });

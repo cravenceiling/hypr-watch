@@ -126,7 +126,19 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
     },
     health_status:async()=>{const health=z.record(z.string(),z.unknown()).parse((await call('status')).health);return {...health,configured:(await call('health/profile')).configured};},
     health_sleep_night:async(a:Record<string,unknown>)=>{v.date('date',a.date);return call('health/sleep/night?date='+a.date);},
-    health_sleep_scores:async(a:Record<string,unknown>)=>call('health/sleep/scores?'+v.dateRange(a.start_date,a.end_date)),
+    // Stages and factors are most of a range reply (a month of sleep with stages is about 120,000 characters); health_sleep_night has one night in full.
+    health_sleep_scores:async(a:Record<string,unknown>)=>{
+      const factors=a.include_factors??false;v.bool('include_factors',factors);
+      const result=await call('health/sleep/scores?'+v.dateRange(a.start_date,a.end_date));
+      if(factors || !Array.isArray(result.nights)) return result;
+      return {...result,nights:result.nights.map(n=>{if(!n?.score) return n;const {factors:_,...score}=n.score;return {...n,score};})};
+    },
+    health_sleep:async(a:Record<string,unknown>)=>{
+      const stages=a.include_stages??false;v.bool('include_stages',stages);
+      const result=await call('health/sleep?'+v.dateRange(a.start_date,a.end_date));
+      if(stages || !Array.isArray(result.sessions)) return result;
+      return {...result,sessions:result.sessions.map(({stages:_,...session})=>session)};
+    },
     health_series:async(a:Record<string,unknown>)=>{
       if(!['steps','heart_rate','spo2','stress'].includes(String(a.metric))) throw new Error('metric must be one of: steps, heart_rate, spo2, stress.');
       const bucket=a.bucket_minutes??15;if(typeof bucket!=='number' || ![1,5,15,60].includes(bucket)) throw new Error('bucket_minutes must be one of: 1, 5, 15, 60.');
@@ -135,6 +147,6 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
     set_health_profile:async(a:Record<string,unknown>)=>{v.date('birthday',a.birthday);return call('health/profile','PUT',a);},
     set_notification_settings:async(a:Record<string,unknown>)=>call('notifications','PUT',{allowed:a.allowed,calls:a.calls}),
   } satisfies Record<string,Handler>);
-  for(const suffix of ['days','sleep','samples','workouts']) tools['health_'+suffix]=async a=>call('health/'+suffix+'?'+v.dateRange(a.start_date,a.end_date));
+  for(const suffix of ['days','samples','workouts']) tools['health_'+suffix]=async a=>call('health/'+suffix+'?'+v.dateRange(a.start_date,a.end_date));
   return tools;
 }
