@@ -18,12 +18,17 @@ export function page(name:string,args:Record<string,unknown>,result:Record<strin
   if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
   const all=result[key];
   if(!Array.isArray(all) || (!offset && text(result).length<=budget)) return result;
-  // Items are measured nested two deep, as they sit in the reply, so indentation counts; 200 covers the paging fields.
+  // Items are measured nested two deep, as they sit in the reply, so indentation counts; 200 is a first guess at the paging fields.
   const {[key]:_,...rest}=result,items:unknown[]=[],nested=text([[]]).length;let size=text(rest).length+200;
   for(const item of all.slice(offset)) {size+=text([[item]]).length-nested+2;if(items.length && size>budget) break;items.push(item);}
-  const next=offset+items.length,has_more=next<all.length;
-  return {...rest,total:all.length,has_more,next_offset:has_more?next:null,
-    ...(has_more && {more:`Showing ${key} ${offset+1} to ${next} of ${all.length}. Call ${name} with the same arguments and offset ${next} for the next page, or use a shorter range.`}),[key]:items};
+  for(;;) {
+    const next=offset+items.length,has_more=next<all.length;
+    const reply={...rest,total:all.length,has_more,next_offset:has_more?next:null,
+      ...(has_more && {more:`Showing ${key} ${offset+1} to ${next} of ${all.length}. Call ${name} with the same arguments and offset ${next} for the next page, or use a shorter range.`}),[key]:items};
+    // The more line grows with its numbers, so the guess can fall short; the finished page is what must fit.
+    if(items.length<=1 || text(reply).length<=budget) return reply;
+    items.pop();
+  }
 }
 export function createServer(tools=createTools(call,phone)):McpServer {
   const {version}=z.object({version:z.string()}).parse(JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')));

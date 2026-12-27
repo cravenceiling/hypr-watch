@@ -206,6 +206,11 @@ test('health range replies over 40,000 characters come in pages that cover every
   const huge={sessions:[{bed_time:1,note:'y'.repeat(60000)},{bed_time:2}]};
   assert.deepEqual(page('health_sleep',{},huge),{total:2,has_more:true,next_offset:1,more:'Showing sessions 1 to 1 of 2. Call health_sleep with the same arguments and offset 1 for the next page, or use a shorter range.',sessions:[huge.sessions[0]]});
   assert.deepEqual(page('health_sleep',{offset:1},huge),{total:2,has_more:false,next_offset:null,sessions:[{bed_time:2}]});
+  // Long numbers in the more line outgrow the 200 characters first set aside for the paging fields.
+  const far={metric:'heart_rate',bucket:15,points:new Array(600000).fill({t:1,value:'x'.repeat(5630)})};
+  const farPage=page('health_series',{offset:540000},far);
+  assert.deepEqual({...farPage,points:z.array(z.unknown()).parse(farPage.points).length},{metric:'heart_rate',bucket:15,total:600000,has_more:true,next_offset:540006,more:'Showing points 540001 to 540006 of 600000. Call health_series with the same arguments and offset 540006 for the next page, or use a shorter range.',points:6});
+  assert.equal(JSON.stringify(farPage,null,2).length,34336);
   assert.throws(()=>page('health_days',{offset:-1},{days}),/offset must be an integer of 0 or more/);
   assert.throws(()=>page('health_days',{offset:1.5},{days}),/offset must be an integer of 0 or more/);
 });
