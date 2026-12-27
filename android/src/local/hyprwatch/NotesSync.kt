@@ -27,6 +27,9 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     @Volatile
     private var askedAt = System.nanoTime() - ASKED
 
+    /** The read API callers wait for; one at a time, so a hung link cannot queue one per call. */
+    private var reading: Future<*>? = null
+
     @Volatile
     private var requested = false
     private var nextReadAt = 0L
@@ -46,8 +49,11 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
         askedAt = System.nanoTime()
         if (System.nanoTime() - readAt < FRESH) return
         try {
-            // Checked again on the worker: a screen-on read queued just before may already have read.
-            worker.submit(Runnable { if (System.nanoTime() - readAt >= FRESH) run(asked = true) }).get(5, TimeUnit.SECONDS)
+            val read = synchronized(this) {
+                // Checked again on the worker: a screen-on read queued just before may already have read.
+                reading?.takeIf { !it.isDone } ?: worker.submit(Runnable { if (System.nanoTime() - readAt >= FRESH) run(asked = true) }).also { reading = it }
+            }
+            read.get(5, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
             // A slow link or a running batch: answers from the table, as before.
         } catch (e: RejectedExecutionException) {
@@ -125,6 +131,8 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
                 if ("true" == notes.meta("silent_notes_supported")) settled = cycle()
             }
         } catch (e: Exception) {
+            // A failed write leaves its intent to reconcile on the next cycle, which must not wait 5 minutes.
+            settled = false
             try {
                 val message = rootCause(e).message ?: "Sync interrupted"
                 notes.meta("sync_report", JSONObject().put("state", "error").put("message", message).put("at", System.currentTimeMillis()).toString())

@@ -3,6 +3,7 @@ package local.hyprwatch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** The real 15 s scheduler with the screen off: a 5 minute backstop, and fresh reads for the screen and API callers. */
@@ -23,8 +24,7 @@ object NotesIdleTest {
         }
         val start = System.nanoTime()
         val sync = NotesSync(notes, watch)
-        fun age(field: String, seconds: Long) =
-            NotesSync::class.java.getDeclaredField(field).apply { isAccessible = true }.setLong(sync, System.nanoTime() - TimeUnit.SECONDS.toNanos(seconds))
+        fun age(field: String, seconds: Long) = age(sync, field, seconds)
         fun sleepUntil(second: Long) = Thread.sleep(maxOf(0, TimeUnit.SECONDS.toMillis(second) - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)))
         try {
             sync.sync().get(5, TimeUnit.SECONDS)
@@ -68,7 +68,127 @@ object NotesIdleTest {
         } finally {
             sync.shutdown()
         }
+        lostAckWithScreenOff()
+        hungLinkSharesOneRead()
+        for (routeReadsFirst in listOf(true, false)) writesAfterWristChange(routeReadsFirst)
+        println("Notes poll with the screen off: lost ACK, hung link, delete and reopen after a wrist completion checked")
     }
+
+    /** Screen off and nobody asking: a lost create ACK is reconciled on the next tick, not 5 minutes later. */
+    private fun lostAckWithScreenOff() {
+        val (notes, watch, sync) = converged()
+        try {
+            sync.screen(false)
+            notes.records["n"] = note("n")
+            watch.loseCreate = true
+            sync.request()
+            Thread.sleep(500)
+            check(notes.meta("pending_write") != null && watch.creates == 2)
+            val t0 = System.nanoTime()
+            while (notes.meta("pending_write") != null && System.nanoTime() - t0 < TimeUnit.SECONDS.toNanos(20)) Thread.sleep(100)
+            check(notes.meta("pending_write") == null && notes.get("n")!!.getString("watch_state") == "synced") { "lost ACK with the screen off: still pending after 20 s" }
+            check(watch.creates == 2 && watch.items.length() == 2)
+        } finally {
+            sync.shutdown()
+        }
+    }
+
+    /** API callers share one read: while each read hangs 6 s and fails, a second caller does not queue another. */
+    private fun hungLinkSharesOneRead() {
+        val reads = AtomicInteger()
+        val hung = AtomicBoolean(false)
+        val notes = NotesStore()
+        notes.meta("silent_notes_supported", "true")
+        notes.records["a"] = note("a")
+        val watch = WatchConnection()
+        watch.items = object : JSONArray() {
+            override fun toString(): String {
+                reads.incrementAndGet()
+                if (hung.get()) {
+                    Thread.sleep(6_000)
+                    throw IllegalStateException("Simulated hung link")
+                }
+                return super.toString()
+            }
+        }
+        val sync = NotesSync(notes, watch)
+        try {
+            sync.sync().get(5, TimeUnit.SECONDS)
+            // The converge reads 3 times; the 4th is the timer's first tick (3 s), and the next is 15 s away.
+            while (reads.get() < 4) Thread.sleep(20)
+            hung.set(true)
+            age(sync, "readAt", 20)
+            val before = reads.get()
+            val t0 = System.nanoTime()
+            sync.fresh()
+            check(System.nanoTime() - t0 < TimeUnit.MILLISECONDS.toNanos(5_900)) { "an API read waited past its 5 s bound" }
+            sync.fresh()
+            Thread.sleep(500)
+            check(reads.get() - before == 1) { "two API reads on a hung link: ${reads.get() - before} watch reads, expected 1" }
+        } finally {
+            sync.shutdown()
+        }
+    }
+
+    /**
+     * The PATCH and DELETE routes call fresh() first; [routeReadsFirst] false is the order before, as a control.
+     * Screen off for a while, then a wrist completion: a delete must not see the stale watch id, and a reopen must stick.
+     */
+    private fun writesAfterWristChange(routeReadsFirst: Boolean) {
+        var (notes, watch, sync) = converged()
+        try {
+            sync.screen(false)
+            age(sync, "readAt", 20)
+            complete(watch)
+            if (routeReadsFirst) sync.fresh()
+            val refused = try {
+                synchronized(notes) { SyncGuards.requireDeletable(notes.get("a")!!, notes.meta("pending_write"), notes.meta("pending_probe")) }
+                null
+            } catch (e: IllegalArgumentException) {
+                e.message
+            }
+            check(refused == if (routeReadsFirst) null else "Remove this note from the watch before deleting it") { "delete after a wrist completion: $refused" }
+        } finally {
+            sync.shutdown()
+        }
+        converged().let { notes = it.first; watch = it.second; sync = it.third }
+        try {
+            sync.screen(false)
+            age(sync, "readAt", 20)
+            complete(watch)
+            if (routeReadsFirst) sync.fresh()
+            notes.save("a", JSONObject().put("done", false))
+            sync.request()
+            Thread.sleep(1_000)
+            if (routeReadsFirst) {
+                check(!notes.get("a")!!.getBoolean("done") && notes.get("a")!!.getString("watch_state") == "synced") { "a reopen after a wrist completion did not stick" }
+                check(watch.deletes == 1 && watch.creates == 2 && watch.items.length() == 1)
+            } else {
+                check(notes.get("a")!!.getBoolean("done"))
+            }
+        } finally {
+            sync.shutdown()
+        }
+    }
+
+    private fun converged(): Triple<NotesStore, WatchConnection, NotesSync> {
+        val notes = NotesStore()
+        notes.meta("silent_notes_supported", "true")
+        notes.records["a"] = note("a")
+        val watch = WatchConnection()
+        val sync = NotesSync(notes, watch)
+        sync.sync().get(5, TimeUnit.SECONDS)
+        check(watch.creates == 1 && notes.get("a")!!.getString("watch_state") == "synced")
+        return Triple(notes, watch, sync)
+    }
+
+    private fun complete(watch: WatchConnection) {
+        val item = watch.items.getJSONObject(0)
+        item.put("completion_status", 2).put("modified_second", item.getLong("modified_second") + 5)
+    }
+
+    private fun age(sync: NotesSync, field: String, seconds: Long) =
+        NotesSync::class.java.getDeclaredField(field).apply { isAccessible = true }.setLong(sync, System.nanoTime() - TimeUnit.SECONDS.toNanos(seconds))
 
     private fun note(id: String): JSONObject =
         JSONObject().put("id", id).put("title", id).put("body", "Full note").put("watch_title", id)

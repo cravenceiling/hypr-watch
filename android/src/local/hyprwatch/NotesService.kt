@@ -431,8 +431,9 @@ class NotesService : Service() {
         if (path.startsWith("/api/notes/")) {
             val id = path.substring(11)
             if (!id.matches(Regex("[0-9a-f-]{36}"))) throw IllegalArgumentException("Invalid note id")
+            // Before the store lock, which the read's cycle takes: an edit or delete acts on the wrist's latest state.
+            sync.fresh()
             if (method == "GET") {
-                sync.fresh()
                 val n = notes.get(id) ?: throw IllegalArgumentException("Note not found")
                 return JSONObject().put("note", n)
             }
