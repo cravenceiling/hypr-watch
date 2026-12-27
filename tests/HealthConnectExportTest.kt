@@ -41,6 +41,7 @@ object HealthConnectExportTest {
         export()
         dayDigests()
         halfWrittenDay()
+        halfWrittenLeavesFingerprints()
         clockSteps()
         restoreStartsOver()
         callFailures()
@@ -279,6 +280,40 @@ object HealthConnectExportTest {
         export.runNow()
         eq(hc.take().size, 600, "the old values coming back are written")
         check(hc.store.values.map { it.second }.filterIsInstance<HcSteps>().filter { it.start < DAY1 + 86_400 }.all { it.count == 10 }, "and Health Connect holds them")
+    }
+
+    /** A half-written day pushed out of the fingerprints while pending gets no digest, so its values coming back are written. */
+    private fun halfWrittenLeavesFingerprints() {
+        val t = SqlHealth().tables
+        val hc = FakeHealthConnect()
+        val now = DAY1 + 10 * 86_400
+        val export = HealthConnectExport(t, hc) { now * 1000 }
+        export.shutdown()
+        export.setEnabled(true)
+        // The oldest of three fingerprinted days: 600 minutes of steps, two writes, and one more minute.
+        fun oldest(steps: Int, extra: Boolean) =
+            HealthRows(minutes = List(600) { minute(DAY1 + 60L * it, steps, null, null, null) } + listOfNotNull(if (extra) minute(DAY1 + 40_000, 7, null, null, null) else null))
+        fun newer(k: Int) = put(t, id(DAY1 + k * 86_400L, 0), HealthRows(minutes = listOf(minute(DAY1 + k * 86_400L + 60, 5, null, null, null))), now)
+        put(t, id(DAY1, 0), oldest(10, extra = true), now)
+        newer(1)
+        newer(2)
+        export.runNow()
+        eq(hc.take().size, 603, "first run: every record")
+
+        // The extra minute goes and the rest change: it is deleted, 500 are written at 11 steps, then the write fails.
+        put(t, id(DAY1, 0), oldest(11, extra = false), now)
+        var calls = 0
+        hc.onWrite = { if (++calls == 2) throw IOException("Health Connect is limiting writes for now; the rest goes with the next export") }
+        export.runNow()
+        eq(hc.deletes to hc.take().size, listOf("steps:${DAY1 + 40_000}") to 500, "deleted, then half written")
+
+        // A newer day pushes the pending day out of the fingerprints, and its values come back as they were.
+        hc.onWrite = {}
+        newer(3)
+        put(t, id(DAY1, 0), oldest(10, extra = false), now)
+        export.runNow()
+        eq(hc.take().size, 601, "the new day and all of the old day are written")
+        check(hc.store.values.map { it.second }.filterIsInstance<HcSteps>().filter { it.start < DAY1 + 86_400 }.all { it.count == 10 }, "and Health Connect holds the old values")
     }
 
     /** Health Connect's version check, and which files a run finds, when the phone's clock steps. */
