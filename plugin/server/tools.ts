@@ -31,12 +31,22 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
       const fold=(text:string)=>text.normalize('NFKC').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
       const words=fold(query??'').split(/\s+/).filter(Boolean);
       const matching=words.length?all.filter(n=>{const text=fold([n.title,n.body,n.watch_title].filter(field=>typeof field==='string').join('\n'));return words.every(word=>text.includes(word));}):all;
-      // Bodies reach 20,000 characters, so a page by count alone can still flood the context.
-      const page=matching.slice(offset,offset+limit),notes:unknown[]=[];let size=0;
-      for(const note of page) {size+=JSON.stringify(note).length;if(notes.length && size>100000) break;notes.push(note);}
-      const next=offset+notes.length,has_more=next<matching.length,cut=notes.length<page.length;
-      return {total:matching.length,has_more,next_offset:has_more?next:null,
-        ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}.${cut?` The page stopped near 100,000 characters before reaching limit ${limit}.`:''} Call list_notes with offset ${next}${words.length?' and the same query':''} for the next page.`}),notes};
+      const page=matching.slice(offset,offset+limit);
+      const reply=(count:number)=>{
+        const next=offset+count,has_more=next<matching.length,cut=count<page.length;
+        return {total:matching.length,has_more,next_offset:has_more?next:null,
+          ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}.${cut?` The page stopped at 40,000 characters before reaching limit ${limit}.`:''} Call list_notes with offset ${next}${words.length?' and the same query':''} for the next page.`}),notes:page.slice(0,count)};
+      };
+      // Claude Code saves a tool result over about 50,000 characters to a file and shows the model a 2 KB preview,
+      // and bodies reach 20,000 characters, so the page also ends where its reply text (as main.ts prints it) passes 40,000.
+      const fits=(count:number)=>JSON.stringify(reply(count),null,2).length<=40000;
+      let count=page.length;
+      if(count>1 && !fits(count)) {
+        let low=1,high=count-1;
+        while(low<high) {const mid=Math.ceil((low+high)/2);if(fits(mid)) low=mid;else high=mid-1;}
+        count=low;
+      }
+      return reply(count);
     },
     create_note:async(a:Record<string,unknown>)=>{
       const data:Record<string,unknown>={title:a.title,body:a.body??'',watch_enabled:a.send_to_watch??false};

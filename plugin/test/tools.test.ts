@@ -95,18 +95,21 @@ test('list_notes returns one page in phone order with total, has_more and a case
   assert.deepEqual(await tools.list_notes({query:'zanzibar'}),{total:0,has_more:false,next_offset:null,notes:[]});
   assert.deepEqual(calls,Array.from({length:10},()=>['notes']));
 });
-test('list_notes stops a page near 100,000 characters but always returns at least one note',async()=>{
-  const big=Array.from({length:10},(_,i)=>({id:`big-${i}`,title:`Big ${i}`,body:'x'.repeat(20000),watch_title:'',done:false,watch_enabled:false,watch_fingerprint:null,watch_state:'not_sent',updated_at:10-i,watch_id:null}));
-  assert.equal(JSON.stringify(big[0]).length,20174);
-  const tools=createTools(async()=>({notes:structuredClone(big)}),handoff);
-  assert.deepEqual(await tools.list_notes({}),{total:10,has_more:true,next_offset:4,more:'Showing notes 1 to 4 of 10. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 4 for the next page.',notes:big.slice(0,4)});
-  assert.deepEqual(await tools.list_notes({offset:4,query:'big'}),{total:10,has_more:true,next_offset:8,more:'Showing notes 5 to 8 of 10. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 8 and the same query for the next page.',notes:big.slice(4,8)});
+test('list_notes ends a page before its reply text passes 40,000 characters but always returns at least one note',async()=>{
+  const big=Array.from({length:10},(_,i)=>({id:`big-${i}`,title:`Big ${i}`,body:'x'.repeat(9000),watch_title:'',done:false,watch_enabled:false,watch_fingerprint:null,watch_state:'not_sent',updated_at:10-i,watch_id:null}));
+  const tools=createTools(async()=>({notes:structuredClone(big)}),handoff),text=(value:unknown)=>JSON.stringify(value,null,2).length;
+  const first=await tools.list_notes({});
+  assert.deepEqual(first,{total:10,has_more:true,next_offset:4,more:'Showing notes 1 to 4 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 4 for the next page.',notes:big.slice(0,4)});
+  assert.equal(text(first),37285);
+  assert.equal(text({...first,next_offset:5,more:'Showing notes 1 to 5 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 5 for the next page.',notes:big.slice(0,5)}),46549);
+  assert.deepEqual(await tools.list_notes({offset:4,query:'big'}),{total:10,has_more:true,next_offset:8,more:'Showing notes 5 to 8 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 8 and the same query for the next page.',notes:big.slice(4,8)});
   assert.deepEqual(await tools.list_notes({offset:8}),{total:10,has_more:false,next_offset:null,notes:big.slice(8)});
   assert.deepEqual(await tools.list_notes({limit:3}),{total:10,has_more:true,next_offset:3,more:'Showing notes 1 to 3 of 10. Call list_notes with offset 3 for the next page.',notes:big.slice(0,3)});
-  const huge=[{id:'huge',title:'Huge',body:'y'.repeat(150000)},{id:'small',title:'Small',body:''}];
+  const huge=[{id:'huge',title:'Huge',body:'y'.repeat(50000)},{id:'small',title:'Small',body:''}];
   const one=createTools(async()=>({notes:structuredClone(huge)}),handoff);
-  assert.deepEqual(await one.list_notes({}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. The page stopped near 100,000 characters before reaching limit 50. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
+  assert.deepEqual(await one.list_notes({}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
   assert.deepEqual(await one.list_notes({offset:1}),{total:2,has_more:false,next_offset:null,notes:[huge[1]]});
+  assert.deepEqual(await one.list_notes({limit:1}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
 });
 test('list_notes search ignores accents, compatibility forms and blank queries, and needs every word',async()=>{
   const notes=[{id:'a',title:'Café list',body:'',watch_title:''},{id:'b',title:'Shopping: list',body:'',watch_title:''},{id:'c',title:'Shopping',body:'eggs',watch_title:''},
