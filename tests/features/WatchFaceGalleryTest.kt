@@ -10,6 +10,7 @@ import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 object WatchFaceGalleryTest {
     private const val BIN = "https://region-cdn-fds.xiaomiwear.com/face.bin"
@@ -43,6 +44,7 @@ object WatchFaceGalleryTest {
             catalogPreviews(File(cache, "catalog-previews"))
             listedPreviewIdentity(File(cache, "listed-identity"))
             parallelPreviews(File(cache, "parallel-previews"))
+            slowPreviews(File(cache, "slow-previews"))
             previews(File(cache, "images"))
             catalogConcurrency(File(cache, "concurrency"))
             installScheduling(File(cache, "scheduling"))
@@ -192,7 +194,7 @@ object WatchFaceGalleryTest {
         calls.clear()
         store.image("/api/watch-faces/catalog/123/preview/0")
         check(calls.size == 1 && calls.single() == ICON)
-        // Entries without a URL and IDs absent from the latest page still use detail.
+        // Entries without a URL and IDs absent from the last two pages still use detail.
         val fallback = WatchFaceStore(File(cache, "fallback")) { url, _, _ ->
             calls.add(url)
             when {
@@ -208,11 +210,24 @@ object WatchFaceGalleryTest {
         check(calls.size == 2 && calls.first().contains("/detail?"))
         listEntry = entry.replace("123", "124")
         fallback.list(2, 12)
+        fallback.list(3, 12)
         File(cache, "fallback/preview-123-0.png").delete()
         File(cache, "fallback/detail-123.json").delete()
         calls.clear()
         fallback.image("/api/watch-faces/catalog/123/preview/0")
         check(calls.size == 2 && calls.first().contains("id=123"))
+        // After Load more, the previous page's queued previews still skip detail.
+        val pages = WatchFaceStore(File(cache, "pages")) { url, _, _ ->
+            calls.add(url)
+            val page = Regex("page=([0-9]+)").find(url)?.groupValues?.get(1)
+            if (page != null) """{"code":200,"data":[{"id":"$page","icon":"$ICON?id=$page"}]}""".toByteArray() else png
+        }
+        pages.list(1, 12)
+        pages.list(2, 12)
+        calls.clear()
+        check(pages.image("/api/watch-faces/catalog/1/preview/0").contentEquals(png))
+        check(pages.image("/api/watch-faces/catalog/2/preview/0").contentEquals(png))
+        check(calls == listOf("$ICON?id=1", "$ICON?id=2"))
     }
 
     private fun parallelPreviews(cache: File) {
@@ -240,6 +255,50 @@ object WatchFaceGalleryTest {
             fail = false
             check(store.image("/api/watch-faces/catalog/125/preview/0").contentEquals(png))
             check(cache.listFiles()!!.count { it.extension == "png" } == 1)
+        } finally {
+            release.countDown()
+            pool.shutdown()
+            check(pool.awaitTermination(3, TimeUnit.SECONDS))
+        }
+    }
+
+    /** Previews slower than the one-second slot wait must not turn details, lists or installs busy. */
+    private fun slowPreviews(cache: File) {
+        var entered = CountDownLatch(2)
+        var release = CountDownLatch(1)
+        fun face(id: String) = """{"code":200,"data":${entry.replace("123", id).replace(ICON, "$ICON?id=$id")}}""".toByteArray()
+        val get: (String, Int, (Int) -> Unit) -> ByteArray = { url, _, _ ->
+            val id = Regex("id=([0-9]+)").find(url)?.groupValues?.get(1)
+            when {
+                url == BIN -> file
+                "/list?" in url -> """{"code":200,"data":[${(1..12).joinToString(",") { entry.replace("123", "$it").replace(ICON, "$ICON?id=$it") }}]}""".toByteArray()
+                url.startsWith(ICON) || id!!.startsWith("90") -> {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    if (url.startsWith(ICON)) png else face(id!!)
+                }
+                else -> face(id)
+            }
+        }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            for (listed in listOf(true, false)) {
+                entered = CountDownLatch(2)
+                release = CountDownLatch(1)
+                val store = WatchFaceStore(File(cache, "$listed"), get = get)
+                val rig = FeatureRig(WatchFacesFeature(store = store))
+                if (listed) store.list(1, 12)
+                val ids = if (listed) listOf(1, 2) else listOf(901, 902)
+                val loading = ids.map { id -> pool.submit<ByteArray> { store.image("/api/watch-faces/catalog/$id/preview/0") } }
+                check(entered.await(3, TimeUnit.SECONDS))
+                for (id in 3..10) check(rig.call("GET", "/api/watch-faces/catalog/$id").first == 200)
+                check(rig.call("GET", "/api/watch-faces/catalog?page=2&size=12").first == 200)
+                check(store.download("123") {}.contentEquals(file))
+                check(runCatching { store.image("/api/watch-faces/catalog/3/preview/0") }.exceptionOrNull() is Http.Conflict)
+                check(loading.none { it.isDone })
+                release.countDown()
+                for (request in loading) check(request.get(3, TimeUnit.SECONDS).contentEquals(png))
+            }
         } finally {
             release.countDown()
             pool.shutdown()
@@ -284,8 +343,10 @@ object WatchFaceGalleryTest {
     private fun catalogConcurrency(cache: File) {
         val entered = CountDownLatch(2)
         val release = CountDownLatch(1)
+        val calls = AtomicInteger()
         val store = WatchFaceStore(cache) { url, _, _ ->
             if (url == ICON || url.contains("/list?")) {
+                calls.incrementAndGet()
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
                 if (url == ICON) png else list
@@ -293,19 +354,24 @@ object WatchFaceGalleryTest {
         }
         store.detail("123")
         val rig = FeatureRig(WatchFacesFeature(store = store))
-        val pool = Executors.newFixedThreadPool(4)
+        val pool = Executors.newFixedThreadPool(5)
         try {
             val listing = pool.submit<Pair<Int, JSONObject>> { rig.call("GET", "/api/watch-faces/catalog") }
             val preview = pool.submit<ByteArray> { store.image("/api/watch-faces/catalog/123/preview/0") }
             check(entered.await(3, TimeUnit.SECONDS))
-            val third = pool.submit<Pair<Int, JSONObject>> { rig.call("GET", "/api/watch-faces/catalog/124") }
+            // Previews leave a slot free, so a detail refresh goes straight through.
+            check(store.detail("123", refresh = true).id == "123")
+            val second = pool.submit<Pair<Int, JSONObject>> { rig.call("GET", "/api/watch-faces/catalog?page=2") }
+            await("third slot taken") { calls.get() == 3 }
+            val fourth = pool.submit<Pair<Int, JSONObject>> { rig.call("GET", "/api/watch-faces/catalog/125") }
             val status = pool.submit<JSONObject> { rig.status() }
             check(status.get(500, TimeUnit.MILLISECONDS).has("watch_faces"))
-            val result = third.get(2, TimeUnit.SECONDS)
+            val result = fourth.get(2, TimeUnit.SECONDS)
             check(result.first == 409 && result.second.getString("error").contains("catalog is busy"))
-            check(!listing.isDone && !preview.isDone)
+            check(!listing.isDone && !preview.isDone && !second.isDone)
             release.countDown()
             check(listing.get(2, TimeUnit.SECONDS).first == 200)
+            check(second.get(2, TimeUnit.SECONDS).first == 200)
             check(preview.get(2, TimeUnit.SECONDS).contentEquals(png))
             check(store.detail("123", refresh = true).id == "123")
         } finally {

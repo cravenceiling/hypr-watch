@@ -38,14 +38,15 @@ class WatchFaceStore(
 ) {
     data class Page(val faces: List<StoreFace>, val hasMore: Boolean)
 
-    // Two previews share the two catalog slots with list and detail calls, which wait up to a second.
+    // Previews hold at most two of the three catalog slots, so list, detail and install calls always find one.
     private val images = Semaphore(2)
-    private val catalog = Semaphore(2)
+    private val catalog = Semaphore(3)
 
-    /** The latest list page, under its firmware key and cache time, so its previews need no detail call. */
+    /** A list page under its firmware key and cache time, so its previews need no detail call. */
     private class Listed(val version: String?, val at: Long, val faces: Map<String, StoreFace>)
 
-    @Volatile private var listed: Listed? = null
+    // The previous page too: after Load more, the earlier page's previews are often still queued.
+    @Volatile private var listed: List<Listed> = emptyList()
 
     private var evictedAt = Long.MIN_VALUE
 
@@ -67,7 +68,7 @@ class WatchFaceStore(
         val version = version()
         val (body, at) = metadata("list-$page-$size", "list&page=$page&size=$size", version = version)
         val faces = parseList(body, log)
-        listed = Listed(version, at, faces.take(40).associateBy { it.id })
+        listed = listOf(Listed(version, at, faces.take(40).associateBy { it.id })) + listed.take(1)
         return Page(faces, (data(body) as JSONArray).length() == size)
     }
 
@@ -124,12 +125,14 @@ class WatchFaceStore(
         evict()
         val file = File(cache, "preview-$id-$index.png")
         if (fresh(file, IMAGE_TTL)) return file.readBytes()
-        val face = listed?.takeIf { it.version == version() && now() - it.at in 0 until METADATA_TTL }
-            ?.faces?.get(id)?.takeIf { index < it.previews.size } ?: detail(id)
-        val url = face.previews.getOrNull(index) ?: throw IllegalArgumentException("This face has no preview")
-        require(imageAllowed(face, url)) { "Preview host is not in this face's catalog entry" }
         if (!images.tryAcquire()) throw Http.Conflict("Another preview is loading; try again")
         val bytes = try {
+            val version = version()
+            val face = listed.firstNotNullOfOrNull { page ->
+                page.faces[id]?.takeIf { page.version == version && now() - page.at in 0 until METADATA_TTL && index < it.previews.size }
+            } ?: detail(id)
+            val url = face.previews.getOrNull(index) ?: throw IllegalArgumentException("This face has no preview")
+            require(imageAllowed(face, url)) { "Preview host is not in this face's catalog entry" }
             catalogGet(url)
         } finally {
             images.release()
