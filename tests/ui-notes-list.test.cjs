@@ -309,3 +309,18 @@ test('polls, edits, searches, selection and clock ticks between chunks leave no 
   assert.equal(r.list('notes').length, 997);
   assert.equal(r.html('notes'), r.oneShot('notes'));
 });
+
+test('a poll mid-build keeps the focused card even when a new note pushes it past the cards shown', () => {
+  const r = rig(manyNotes(1000));
+  r.start();
+  r.step();
+  const focused = r.list('notes')[539];
+  vm.runInContext('document', r.context).activeElement = { closest: () => focused, dataset: { role: 'open' } };
+
+  r.state.notes = [note(5000, { title: 'New note', updated_at: NOW + 1 }), ...r.state.notes];
+  r.start();
+  assert.equal(r.list('notes').length, 541);
+  assert.ok(r.list('notes')[540] === focused, 'the focused card stays in the list');
+  r.flush();
+  assert.equal(r.html('notes'), r.oneShot('notes'));
+});

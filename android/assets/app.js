@@ -503,13 +503,15 @@ function renderNotes() {
   const keep = focusKey();
 
   clearTimeout(cardBuild.timer);
-  // A poll or the minute tick keeps every card a list already shows, so the scroll position holds.
-  // A new search starts over from the first cards.
+  // A poll or the minute tick keeps every card a list already shows, so the scroll position holds,
+  // and the focused card, which a note added above it would otherwise push out. A new search starts
+  // over from the first cards.
   const newQuery = query !== cardBuild.query;
   cardBuild.query = query;
   cardBuild.lists = [[$('notes'), activeShown], [$('done-notes'), doneShown]];
   for (const [list, shown] of cardBuild.lists) {
-    const count = newQuery ? FIRST_CARDS : Math.max(FIRST_CARDS, list.childNodes.length);
+    const focused = keep ? shown.findIndex((note) => note.id === keep.id) + 1 : 0;
+    const count = Math.max(FIRST_CARDS, newQuery ? 0 : list.childNodes.length, focused);
     placeCards(list, shown.slice(0, count).map((note) => noteCard(note).node));
     list.style.paddingBottom = shown.length > list.childNodes.length ? (shown.length - list.childNodes.length) * CARD_HEIGHT + 'px' : '';
   }
