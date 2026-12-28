@@ -4,7 +4,7 @@ import { mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync,mkdirSync,stat
 import { tmpdir } from 'node:os';
 import { join,resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createPhone,RELEASED_PREFS,STOPPED } from '../server/phone.ts';
+import { createPhone,connectUsb,RELEASED_PREFS,STOPPED } from '../server/phone.ts';
 import type { PhoneDependencies } from '../server/phone.ts';
 import { stateDir,connection } from '../server/state.ts';
 import { LanError,IDENTITY_ERROR,REVOKED_ERROR } from '../server/lan.ts';
@@ -13,6 +13,7 @@ const ENABLE=['shell','pm','enable','--user','0','com.xiaomi.wearable'];
 const STOP=['shell','am','force-stop','local.hyprwatch'];
 const WRITE=['shell',"run-as local.hyprwatch sh -c 'mkdir -p shared_prefs && cat > shared_prefs/watch-link.xml.new && rm -f shared_prefs/watch-link.xml.bak && mv shared_prefs/watch-link.xml.new shared_prefs/watch-link.xml'"];
 const READ=['exec-out','run-as','local.hyprwatch','cat','shared_prefs/watch-link.xml'];
+const CALL=['exec-out','content','call','--uri','content://local.hyprwatch.adb','--method','release'];
 const matches=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 function fixture(overrides:Partial<PhoneDependencies>={}) {
   const dir=mkdtempSync(join(tmpdir(),'hypr-companion-')),calls:unknown[][]=[],written:string[]=[];
@@ -95,6 +96,22 @@ for(const apiError of [new Error('Hypr Watch is not answering'),new Error('watch
     } finally {f.close();}
   });
 }
+for(const refusal of ['throw','run-as: package not debuggable: local.hyprwatch']) {
+  test('release falls back to the content provider when run-as is refused: '+refusal,async()=>{
+    const f=fixture();writeFileSync(f.record,JSON.stringify({restore_mi_fitness:true}));const adb=f.deps.adb;
+    const phone=createPhone({...f.deps,call:async path=>{f.calls.push(['api',path]);throw new Error('Hypr Watch is not answering');},adb:(args,input)=>{
+      const out=adb(args,input);
+      if(matches(args,WRITE) && refusal==='throw') throw new Error('ADB failure');
+      if(matches(args,READ)) return refusal==='throw'?out:refusal;
+      return matches(args,CALL)?'Result: Bundle[{released=true}]':out;
+    }});
+    try {
+      assert.deepEqual(await phone.release(),{watch:{state:'disconnected'},mi_fitness_restored:true,message:STOPPED});
+      assert.deepEqual(f.calls,[['api','watch/disconnect'],['adb',...STOP],['adb',...WRITE],...(refusal==='throw'?[]:[['adb',...READ]]),['adb',...CALL],['adb',...ENABLE]]);
+      assert.equal(existsSync(f.record),false);
+    } finally {f.close();}
+  });
+}
 for(const failure of [STOP,WRITE,READ,['bad read']]) {
   test('Mi Fitness stays paused when release fails at '+failure.join(' '),async()=>{
     const f=fixture();writeFileSync(f.record,JSON.stringify({restore_mi_fitness:true}));const adb=f.deps.adb;
@@ -108,6 +125,31 @@ test('failed take-over keeps Mi Fitness paused if release cannot be guaranteed',
   const phone=createPhone({...f.deps,call:async path=>{if(path==='watch/disconnect') throw new Error('Hypr Watch is not answering');return {watch:{state:'error',error:'Timed out at opening socket'}};},adb:(args,input)=>{if(matches(args,STOP)) throw new Error('ADB failure');return adb(args,input);}});
   try {await assert.rejects(phone.takeOver(),/^Error: Timed out at opening socket\. Hypr Watch did not release the watch .*Mi Fitness stays paused\. Reconnect the phone by USB, then run hypr-watch usb --release\.$/);assert.ok(existsSync(f.record));assert.ok(!f.calls.some(c=>matches(c,['adb',...ENABLE])));}
   finally {f.close();}
+});
+const FORWARD=['forward','tcp:8766','tcp:8766'];
+const RUN_AS_TOKEN=['exec-out','run-as','local.hyprwatch','cat','files/api-token'];
+const CONTENT_TOKEN=['exec-out','content','read','--uri','content://local.hyprwatch.adb/api-token'];
+const TOKEN='Q2x2bLx1Hq0fW1Zk3n9yT8aE4rU7iO6pS5dF0gJ_h-c';
+for(const [name,runAs,content,expected] of [
+  ['debuggable install answers run-as',TOKEN,null,[FORWARD,RUN_AS_TOKEN]],
+  ['run-as refused in text reads the provider','run-as: package not debuggable: local.hyprwatch',TOKEN,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]],
+  ['run-as failing reads the provider',new Error('ADB failure'),TOKEN,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]],
+] as const) {
+  test('USB token: '+name,()=>{
+    const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;const calls:string[][]=[];
+    try {
+      assert.equal(connectUsb(args=>{calls.push(args);const out=matches(args,RUN_AS_TOKEN)?runAs:matches(args,CONTENT_TOKEN)?content:'';if(out instanceof Error) throw out;return out??'';}),TOKEN);
+      assert.deepEqual(calls,expected);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir,'hypr-watch','connection.json'),'utf8')),{url:'http://127.0.0.1:8766',token:TOKEN});
+    } finally {if(prior===undefined) delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=prior;rmSync(dir,{recursive:true,force:true});}
+  });
+}
+test('USB token: no token from either path asks to open the app',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;const calls:string[][]=[];
+  try {
+    assert.throws(()=>connectUsb(args=>{calls.push(args);return matches(args,RUN_AS_TOKEN)?'cat: files/api-token: No such file or directory':matches(args,CONTENT_TOKEN)?'Error while accessing provider:local.hyprwatch.adb':'';}),{message:'Open Hypr Watch on the phone first.'});
+    assert.deepEqual(calls,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]);assert.equal(existsSync(join(dir,'hypr-watch','connection.json')),false);
+  } finally {if(prior===undefined) delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=prior;rmSync(dir,{recursive:true,force:true});}
 });
 test('LAN-only handoff calls API without ADB and retains the companion record',async()=>{
   const f=fixture({usbAvailable:()=>false});

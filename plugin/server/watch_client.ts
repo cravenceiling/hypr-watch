@@ -16,10 +16,15 @@ export function adb(args:string[],input?:string):string {
   catch { throw new Error('Connect the phone by USB with debugging authorized, then retry.'); }
 }
 export function usbAvailable():boolean {try {return adb(['get-state'])==='device';} catch {return false;}}
-export function connectUsb():string {
-  adb(['forward','tcp:8766','tcp:8766']);
-  const token=adb(['exec-out','run-as',APP,'cat','files/api-token']);
-  if (token.length<32) throw new Error('Open Hypr Watch on the phone first.');
+// exec-out drops the exit status, so a refused run-as or content command shows up only as text that is not a token.
+const TOKEN=/^[\w-]{32,}$/;
+// Debuggable installs from before AdbProvider allow only run-as; newer ones refuse it at once and answer `adb shell content`.
+export function connectUsb(run=adb):string {
+  run(['forward','tcp:8766','tcp:8766']);
+  let token='';
+  try {token=run(['exec-out','run-as',APP,'cat','files/api-token']);} catch {}
+  if (!TOKEN.test(token)) token=run(['exec-out','content','read','--uri',`content://${APP}.adb/api-token`]);
+  if (!TOKEN.test(token)) throw new Error('Open Hypr Watch on the phone first.');
   atomicWrite(join(stateDir(),'connection.json'),{url:'http://127.0.0.1:8766',token});return token;
 }
 export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
