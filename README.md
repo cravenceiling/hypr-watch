@@ -82,11 +82,16 @@ over the token, turn it on.
 
 Earlier builds were debuggable, and the helper used `run-as` instead. It still
 tries that first, so hypr-watch 0.1.2 and later work with both. Version 0.1.1
-and earlier cannot read the token from a new build: run `npx hypr-watch setup`
-again to move your agents to the current version. Android runs a debuggable app without
-its ahead-of-time compiled code, which made long note lists, imports and the
-first sync 2 to 6 times slower. Installing a new build over an earlier one with the
-same signing key keeps your data.
+and earlier cannot read the token from a new build, and save the error text
+in its place. Coming from an earlier build, run `npx hypr-watch setup` before
+installing the new one, so your agents move to the current version first. If
+the new build is already installed, run `npx hypr-watch setup`, then
+`npx hypr-watch usb` once to save the right token.
+
+Android runs a debuggable app without its ahead-of-time compiled code, which
+made long note lists, imports and the first sync 2 to 6 times slower.
+Installing a new build over an earlier one with the same signing key keeps your
+data.
 
 ## Connect an agent
 
