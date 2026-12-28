@@ -130,27 +130,46 @@ const FORWARD=['forward','tcp:8766','tcp:8766'];
 const RUN_AS_TOKEN=['exec-out','run-as','local.hyprwatch','cat','files/api-token'];
 const CONTENT_TOKEN=['exec-out','content','read','--uri','content://local.hyprwatch.adb/api-token'];
 const TOKEN='Q2x2bLx1Hq0fW1Zk3n9yT8aE4rU7iO6pS5dF0gJ_h-c';
+const NOT_DEBUGGABLE='run-as: package not debuggable: local.hyprwatch';
+const OPEN_FIRST='Open Hypr Watch on the phone first.';
+const REFUSED='The phone did not hand over the Hypr Watch API token over USB. Install the current Hypr Watch build. On Xiaomi phones, also turn on the second USB debugging switch in Developer options, then retry.';
+function usbToken(runAs:string|Error,content:string|null) {
+  const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;const calls:string[][]=[];
+  try {
+    let result:string|Error;
+    try {result=connectUsb(args=>{calls.push(args);const out=matches(args,RUN_AS_TOKEN)?runAs:matches(args,CONTENT_TOKEN)?content:'';if(out instanceof Error) throw out;return out??'';});}
+    catch(error) {result=error as Error;}
+    const saved=join(dir,'hypr-watch','connection.json');
+    return {result,calls,saved:existsSync(saved)?JSON.parse(readFileSync(saved,'utf8')):null};
+  } finally {if(prior===undefined) delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=prior;rmSync(dir,{recursive:true,force:true});}
+}
 for(const [name,runAs,content,expected] of [
   ['debuggable install answers run-as',TOKEN,null,[FORWARD,RUN_AS_TOKEN]],
-  ['run-as refused in text reads the provider','run-as: package not debuggable: local.hyprwatch',TOKEN,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]],
+  ['run-as refused in text reads the provider',NOT_DEBUGGABLE,TOKEN,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]],
   ['run-as failing reads the provider',new Error('ADB failure'),TOKEN,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]],
 ] as const) {
   test('USB token: '+name,()=>{
-    const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;const calls:string[][]=[];
-    try {
-      assert.equal(connectUsb(args=>{calls.push(args);const out=matches(args,RUN_AS_TOKEN)?runAs:matches(args,CONTENT_TOKEN)?content:'';if(out instanceof Error) throw out;return out??'';}),TOKEN);
-      assert.deepEqual(calls,expected);
-      assert.deepEqual(JSON.parse(readFileSync(join(dir,'hypr-watch','connection.json'),'utf8')),{url:'http://127.0.0.1:8766',token:TOKEN});
-    } finally {if(prior===undefined) delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=prior;rmSync(dir,{recursive:true,force:true});}
+    const {result,calls,saved}=usbToken(runAs,content);
+    assert.equal(result,TOKEN);assert.deepEqual(calls,expected);assert.deepEqual(saved,{url:'http://127.0.0.1:8766',token:TOKEN});
   });
 }
-test('USB token: no token from either path asks to open the app',()=>{
-  const dir=mkdtempSync(join(tmpdir(),'hypr-usb-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;const calls:string[][]=[];
-  try {
-    assert.throws(()=>connectUsb(args=>{calls.push(args);return matches(args,RUN_AS_TOKEN)?'cat: files/api-token: No such file or directory':matches(args,CONTENT_TOKEN)?'Error while accessing provider:local.hyprwatch.adb':'';}),{message:'Open Hypr Watch on the phone first.'});
-    assert.deepEqual(calls,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]);assert.equal(existsSync(join(dir,'hypr-watch','connection.json')),false);
-  } finally {if(prior===undefined) delete process.env.XDG_STATE_HOME;else process.env.XDG_STATE_HOME=prior;rmSync(dir,{recursive:true,force:true});}
+// 0.1.1 took any output of 32 characters or more as the token, this refusal included.
+test('USB token: run-as refusal text is never saved as the token',()=>{
+  assert.equal(NOT_DEBUGGABLE.length,47);
+  const {result,calls,saved}=usbToken(NOT_DEBUGGABLE,'Error while accessing provider:local.hyprwatch.adb\njava.lang.IllegalArgumentException: Unknown authority local.hyprwatch.adb');
+  assert.equal((result as Error).message,REFUSED);assert.deepEqual(calls,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]);assert.equal(saved,null);
 });
+for(const [name,runAs,content,message] of [
+  ['debuggable install not opened yet','cat: files/api-token: No such file or directory','Error while accessing provider:local.hyprwatch.adb\njava.lang.IllegalArgumentException: Unknown authority local.hyprwatch.adb',OPEN_FIRST],
+  ['current install not opened yet',NOT_DEBUGGABLE,'Error while accessing provider:local.hyprwatch.adb\njava.io.FileNotFoundException: Open Hypr Watch first',OPEN_FIRST],
+  ['provider refused',NOT_DEBUGGABLE,'Error while accessing provider:local.hyprwatch.adb\nPermission Denial: reading local.hyprwatch.AdbProvider',REFUSED],
+  ['adb failing for run-as, provider refused',new Error('ADB failure'),'Error while accessing provider:local.hyprwatch.adb',REFUSED],
+] as const) {
+  test('USB token: '+name,()=>{
+    const {result,calls,saved}=usbToken(runAs,content);
+    assert.equal((result as Error).message,message);assert.deepEqual(calls,[FORWARD,RUN_AS_TOKEN,CONTENT_TOKEN]);assert.equal(saved,null);
+  });
+}
 test('LAN-only handoff calls API without ADB and retains the companion record',async()=>{
   const f=fixture({usbAvailable:()=>false});
   f.phone=createPhone({...f.deps,call:async path=>{f.calls.push(['api',path]);return {watch:{state:path==='watch/connect'?'connected':'disconnected'}};}});

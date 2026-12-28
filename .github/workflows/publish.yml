@@ -1,6 +1,6 @@
 name: Publish hypr-watch
 
-# Pushing a tag like hypr-watch-v0.1.1 publishes plugin/ to npm. npm trusts this workflow
+# Pushing a tag like hypr-watch-v0.1.2 publishes plugin/ to npm. npm trusts this workflow
 # (trusted publishing over OIDC), so no npm token is stored in the repo. The `npm`
 # environment needs an approval before the job runs.
 on:

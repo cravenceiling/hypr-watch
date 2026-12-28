@@ -60,9 +60,13 @@ bash scripts/build-android.sh --new-key
 adb install -r build/android/hypr-watch.apk
 
 # Give the app your watch key. It stays in the app's private storage.
-echo '{"auth_key": "<your 32 hex digits>"}' |
-  adb shell content write --uri content://local.hyprwatch.adb/watch.json
+# The key goes through stdin, so it stays out of the computer's process list.
+echo '<your 32 hex digits>' |
+  adb shell 'content call --uri content://local.hyprwatch.adb --method watch-key --arg "$(cat)"'
 ```
+
+The phone answers `Result: Bundle[{saved=true}]`, or an error if the key is not
+32 hex digits.
 
 Pair the watch in Android's Bluetooth settings, then open Hypr Watch.
 Keep the signing key in `~/.local/state/hypr-watch/`. An APK signed with a
@@ -70,12 +74,16 @@ different key cannot update the app, and reinstalling wipes your data.
 
 The PC helper reads the app's API token over USB with `adb shell content`.
 The app answers only the adb shell user (and root), for three things: reading
-the token, writing `watch.json`, and marking the watch released. Anyone with
+the token, setting the watch key, and marking the watch released. Anyone with
 USB debugging access to your unlocked phone can do those three, and with the
-token, use the app's API. `content write` needs Android 9 or later.
+token, use the app's API. On Xiaomi phones, HyperOS has a second USB debugging
+switch in Developer options; if `hypr-watch usb` says the phone did not hand
+over the token, turn it on.
 
 Earlier builds were debuggable, and the helper used `run-as` instead. It still
-tries that first, so it works with both. Android runs a debuggable app without
+tries that first, so hypr-watch 0.1.2 and later work with both. Version 0.1.1
+and earlier cannot read the token from a new build: run `npx hypr-watch setup`
+again to move your agents to the current version. Android runs a debuggable app without
 its ahead-of-time compiled code, which made long note lists, imports and the
 first sync 2 to 6 times slower. Installing a new build over an earlier one with the
 same signing key keeps your data.

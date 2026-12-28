@@ -210,9 +210,9 @@ watch released when the app does not answer, through `adb shell content`
 
 Watch access requires a privately provisioned authentication key in the app's
 private `files/watch.json`, with an `auth_key` field containing 32 hexadecimal
-characters. Write it with `adb shell content write --uri
-content://local.hyprwatch.adb/watch.json` (Android 9 or later), as the README
-shows. No key-extraction or first-time provisioning helper is included.
+characters. Set it with `adb shell content call --uri
+content://local.hyprwatch.adb --method watch-key --arg <key>`, which checks the
+key and writes the file; the README shows how to pass the key on stdin. No key-extraction or first-time provisioning helper is included.
 Building the APK alone does not configure access to your watch.
 An APK reinstall with preserved app data retains the key. Uninstalling the app
 or clearing its data deletes notes, health data and the watch key; make a

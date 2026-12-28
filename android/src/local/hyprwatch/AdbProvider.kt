@@ -7,13 +7,15 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
 
 /**
- * The three things the USB helper does in private storage, for `adb shell content`: read api-token, write watch.json,
+ * The three things the USB helper does in private storage, for `adb shell content`: read api-token, call watch-key,
  * call release. A debuggable APK let it use `run-as` instead, but debuggable apps run without ahead-of-time compiled code.
  * The manifest requires DUMP, which `pm grant` can also give an app, so only the adb shell and root uids get through.
+ * The key goes through `call`, not `content write`, because Android 8 has no `content write`.
  */
 class AdbProvider : ContentProvider() {
     override fun onCreate() = true
@@ -25,27 +27,32 @@ class AdbProvider : ContentProvider() {
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         requireAdbShell()
-        val files = context!!.filesDir
-        return when {
-            uri.path == "/api-token" && mode == "r" -> {
-                val f = File(files, "api-token")
-                if (!f.exists()) throw FileNotFoundException("Open Hypr Watch first")
-                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
-            }
-            uri.path == "/watch.json" && mode.startsWith("w") ->
-                ParcelFileDescriptor.open(File(files, "watch.json"), ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE)
-            else -> throw FileNotFoundException(uri.toString())
-        }
+        if (uri.path != "/api-token" || mode != "r") throw FileNotFoundException(uri.toString())
+        val f = File(context!!.filesDir, "api-token")
+        if (!f.exists()) throw FileNotFoundException("Open Hypr Watch first")
+        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
     }
 
-    /** What `/watch/disconnect` leaves behind, for when the app does not answer: not owned, released. */
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         requireAdbShell()
-        require(method == "release") { "Unknown method" }
-        val store = LinkStore(context!!)
-        store.save(store.load().copy(owned = false, released = true))
-        val saved = store.load()
-        return Bundle().apply { putBoolean("released", saved.released && !saved.owned) }
+        val c = context!!
+        return when (method) {
+            // What `/watch/disconnect` leaves behind, for when the app does not answer: not owned, released.
+            "release" -> {
+                val store = LinkStore(c)
+                store.save(store.load().copy(owned = false, released = true))
+                val saved = store.load()
+                Bundle().apply { putBoolean("released", saved.released && !saved.owned) }
+            }
+            // The message never quotes arg: it is the watch key.
+            "watch-key" -> {
+                val hex = arg?.trim()?.removePrefix("0x")?.removePrefix("0X") ?: ""
+                require(hex.matches(Regex("[0-9a-fA-F]{32}"))) { "The watch key must be 32 hex digits" }
+                File(c.filesDir, "watch.json").writeText(JSONObject().put("auth_key", hex).toString())
+                Bundle().apply { putBoolean("saved", true) }
+            }
+            else -> throw IllegalArgumentException("Unknown method")
+        }
     }
 
     override fun query(uri: Uri, projection: Array<String>?, selection: String?, args: Array<String>?, sort: String?): Cursor? = null

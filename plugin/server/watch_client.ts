@@ -16,15 +16,22 @@ export function adb(args:string[],input?:string):string {
   catch { throw new Error('Connect the phone by USB with debugging authorized, then retry.'); }
 }
 export function usbAvailable():boolean {try {return adb(['get-state'])==='device';} catch {return false;}}
-// exec-out drops the exit status, so a refused run-as or content command shows up only as text that is not a token.
+// exec-out drops the exit status, so a refused run-as or content command comes back as error text of any length,
+// such as "run-as: package not debuggable: local.hyprwatch". Only the token's own alphabet counts as a token.
 const TOKEN=/^[\w-]{32,}$/;
+const NO_TOKEN='Open Hypr Watch on the phone first.';
+const CONTENT_REFUSED='The phone did not hand over the Hypr Watch API token over USB. Install the current Hypr Watch build. On Xiaomi phones, also turn on the second USB debugging switch in Developer options, then retry.';
 // Debuggable installs from before AdbProvider allow only run-as; newer ones refuse it at once and answer `adb shell content`.
 export function connectUsb(run=adb):string {
   run(['forward','tcp:8766','tcp:8766']);
-  let token='';
-  try {token=run(['exec-out','run-as',APP,'cat','files/api-token']);} catch {}
-  if (!TOKEN.test(token)) token=run(['exec-out','content','read','--uri',`content://${APP}.adb/api-token`]);
-  if (!TOKEN.test(token)) throw new Error('Open Hypr Watch on the phone first.');
+  let runAs='';
+  try {runAs=run(['exec-out','run-as',APP,'cat','files/api-token']);} catch {}
+  let token=runAs;
+  if (!TOKEN.test(token)) {
+    token=run(['exec-out','content','read','--uri',`content://${APP}.adb/api-token`]);
+    // cat's error: a debuggable install that has no token yet; the provider's: a newer one that has none yet.
+    if (!TOKEN.test(token)) throw new Error(runAs.startsWith('cat:') || token.includes('Open Hypr Watch first')?NO_TOKEN:CONTENT_REFUSED);
+  }
   atomicWrite(join(stateDir(),'connection.json'),{url:'http://127.0.0.1:8766',token});return token;
 }
 export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
