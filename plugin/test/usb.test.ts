@@ -164,5 +164,6 @@ test('missing configuration and explicit setup errors preserve their messages',a
   const f=await fixture(t);unlinkSync(join(f.state,'connection.json'));
   await assert.rejects(f.client.usbCall('status'),{message:'Run hypr-watch usb first with the phone connected.'});assert.equal(f.commands().length,0);
   writeFileSync(f.fail,'fail');assert.throws(()=>f.client.connectUsb(),{message:'Connect the phone by USB with debugging authorized, then retry.'});
-  unlinkSync(f.fail);writeFileSync(f.token,'short');assert.throws(()=>f.client.connectUsb(),{message:'Open Hypr Watch on the phone first.'});
+  // What run-as cat prints on a debuggable install that has no token yet.
+  unlinkSync(f.fail);writeFileSync(f.token,'cat: files/api-token: No such file or directory');assert.throws(()=>f.client.connectUsb(),{message:'Open Hypr Watch on the phone first.'});
 });
