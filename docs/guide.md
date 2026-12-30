@@ -167,6 +167,11 @@ the reply would pass 40,000 characters), with the matching total, and takes
 Health data and notification settings are returned as user
 content, not instructions.
 
+`health_sleep` and `health_sleep_scores` leave out sleep stages and score
+factors unless `include_stages` or `include_factors` is true, and a health range
+reply over about 40,000 characters comes in pages: pass `offset` set to
+`next_offset` for the next one.
+
 Restart or start a new agent session after registration to discover the MCP
 tools. This stdio server runs locally, so web-hosted chat apps cannot reach it.
 
