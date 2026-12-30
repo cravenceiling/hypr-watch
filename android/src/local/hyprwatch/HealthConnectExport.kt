@@ -370,6 +370,8 @@ class HealthConnectExport(
         var rejected = 0
         var error: String? = null
         var pendingLeft = 0
+        // Set once the run's days are known; a failed or stopped run saves where it got to.
+        var saveProgress: () -> Unit = {}
         try {
             writer.unavailable()?.let { throw IllegalStateException(it) }
             val granted = writer.granted()
@@ -392,15 +394,26 @@ class HealthConnectExport(
                 it.put("ingest_seq", ingested).put("version", version).put("pending", JSONArray(pending))
                     .put("granted", JSONArray(granted.map { t -> t.key }.sorted()))
             }
-            val sent = sentDays()
+            val slots = HashMap<String, Int>()
+            val sent = sentDays(slots)
+            // Days read from the older layout move to their own settings now, the first key last, so a crash midway loses none.
+            for (date in sent.keys.filter { it !in slots }) saveSent(sent, slots, date)
             val digests = digests()
             var digestsChanged = false
-            var skippedUnsaved = false
+            var pendingChanged = false
             // Health Connect may lack what an earlier run sent (a restore, "export all", a type allowed again).
             if (everyDay && digests.isNotEmpty()) {
                 digests.clear()
                 saveDigests(digests)
             }
+            saveProgress = {
+                if (digestsChanged) saveDigests(digests)
+                if (pendingChanged) update { it.put("pending", JSONArray(pending)) }
+                digestsChanged = false
+                pendingChanged = false
+            }
+            // By the run's clock: one that steps back only saves less often, and a crash then repeats more days, never skips one.
+            var savedAt = started
             for (date in pending.descendingSet().toList()) {
                 // Turned off meanwhile: the remaining days stay pending.
                 if (!state().optBoolean("enabled")) break
@@ -410,7 +423,7 @@ class HealthConnectExport(
                 val plan = HealthConnectMap.plan(records, (sent[date] ?: emptyMap()) - running.map { it.id }.toSet(), granted, resend)
                 // Of every record a full resend of the day would write: types allowed, not running.
                 if (digests[date] == HealthConnectMap.digest(plan.sent)) {
-                    if (running.isEmpty()) skippedUnsaved = pending.remove(date) || skippedUnsaved
+                    if (running.isEmpty()) pendingChanged = pending.remove(date) || pendingChanged
                     unchanged += plan.sent.size
                     days++
                     continue
@@ -421,40 +434,45 @@ class HealthConnectExport(
                     for (ids in plan.delete.chunked(CHUNK)) writer.delete(ids)
                     // Forgotten at once, so a write that fails below never has them deleted twice.
                     sent[date] = (sent[date] ?: emptyMap()) - plan.delete.toSet()
-                    saveSent(sent)
+                    saveSent(sent, slots, date)
                 }
                 var dayRejected = 0
                 for (chunk in plan.write.chunked(CHUNK)) dayRejected += write(chunk, version)
                 sent[date] = plan.sent
-                if (running.isEmpty()) pending.remove(date)
+                val left = ArrayList<Map.Entry<String, Map<String, Long>>>()
+                while (sent.size > SENT_DAYS) left.add(sent.pollFirstEntry()!!)
+                // An older day is added and trimmed again, which leaves every slot as it was.
+                if (date in sent) saveSent(sent, slots, date)
+                // Done only once its fingerprints are saved, so a failed save keeps the day pending.
+                if (running.isEmpty()) pendingChanged = pending.remove(date) || pendingChanged
                 // The fingerprints cover the newest days. A day leaving them keeps a digest of them, unless it
-                // is still pending and so may be half written. Saved when the run ends; one lost to a crash
-                // only costs a resend.
-                while (sent.size > SENT_DAYS) {
-                    val (old, ids) = sent.pollFirstEntry()!!
+                // is still pending and so may be half written. One lost to a crash only costs a resend.
+                for ((old, ids) in left) {
                     if (old !in pending) {
                         digests[old] = HealthConnectMap.digest(ids)
                         digestsChanged = true
                     }
                 }
-                saveSent(sent)
-                update { it.put("pending", JSONArray(pending)) }
-                skippedUnsaved = false
+                // A crash repeats the days since the last save; their records are upserts by id, so that costs only time.
+                if (clock() - savedAt >= SAVE_MS) {
+                    saveProgress()
+                    savedAt = clock()
+                }
                 written += plan.write.size - dayRejected
                 rejected += dayRejected
                 deleted += plan.delete.size
                 unchanged += plan.unchanged
                 days++
             }
-            if (digestsChanged) saveDigests(digests)
-            // Skipped days leave pending here, so a long run of them costs one write.
-            if (skippedUnsaved) update { it.put("pending", JSONArray(pending)) }
+            saveProgress()
         } catch (e: InterruptedException) {
             // shutdown(): not a failure, and the remaining days stay pending.
+            saveProgress()
             Thread.currentThread().interrupt()
             return
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
+            saveProgress()
             pendingLeft = state().optJSONArray("pending")?.length() ?: 0
         } finally {
             running = false
@@ -547,20 +565,31 @@ class HealthConnectExport(
         source.setting(STATE, s.toString())
     }
 
-    private fun sentDays(): TreeMap<String, Map<String, Long>> {
+    /** The fingerprinted days, and in [slots] which of [SENT_KEYS] holds each. */
+    private fun sentDays(slots: MutableMap<String, Int>): TreeMap<String, Map<String, Long>> {
         val out = TreeMap<String, Map<String, Long>>()
-        val j = source.setting(SENT)?.let(::JSONObject) ?: return out
-        for (date in j.keys()) {
-            val day = j.getJSONObject(date)
-            out[date] = day.keys().asSequence().associateWith { day.getLong(it) }
+        for ((slot, key) in SENT_KEYS.withIndex()) {
+            val j = JSONObject(source.setting(key) ?: "{}")
+            val date = j.optString("date")
+            // Older versions kept every fingerprinted day in the first key, as date to ids, with no "date".
+            val days = if (date.isEmpty()) j else JSONObject().put(date, j.getJSONObject("ids"))
+            for (d in days.keys()) {
+                val ids = days.getJSONObject(d)
+                out[d] = ids.keys().asSequence().associateWith { ids.getLong(it) }
+                if (date.isNotEmpty()) slots[d] = slot
+            }
         }
+        // More days than slots would leave a day with nowhere to go; the older layout was trimmed to these too.
+        while (out.size > SENT_DAYS) out.pollFirstEntry()
         return out
     }
 
-    private fun saveSent(days: Map<String, Map<String, Long>>) {
-        val j = JSONObject()
-        for ((date, ids) in days) j.put(date, JSONObject(ids))
-        source.setting(SENT, j.toString())
+    /** Writes [date]'s fingerprints to its slot, or to the last free one: the first key may still hold the older layout. */
+    private fun saveSent(sent: Map<String, Map<String, Long>>, slots: MutableMap<String, Int>, date: String) {
+        slots.keys.retainAll(sent.keys)
+        val ids = sent[date] ?: return
+        val slot = slots.getOrPut(date) { SENT_KEYS.indices.last { it !in slots.values } }
+        source.setting(SENT_KEYS[slot], JSONObject().put("date", date).put("ids", JSONObject(ids)).toString())
     }
 
     private fun digests(): HashMap<String, Long> {
@@ -578,8 +607,15 @@ class HealthConnectExport(
         const val CHUNK = 500
         const val SENT_DAYS = 3
         private const val RETRY_MS = 15 * 60_000L
+        private const val SAVE_MS = 5_000L
         private const val STATE = "health_connect"
         private const val SENT = "health_connect_sent"
+
+        /**
+         * One setting per fingerprinted day, so a run rewrites only the days it changed (normally
+         * today). The first is where older versions kept every day; sentDays reads that layout too.
+         */
+        private val SENT_KEYS = listOf(SENT, "${SENT}_1", "${SENT}_2")
         private const val DIGESTS = "health_connect_digests"
 
         /**
@@ -591,7 +627,7 @@ class HealthConnectExport(
             val s = source.setting(STATE)?.let(::JSONObject) ?: return
             for (k in listOf("ingest_seq", "granted", "pending")) s.remove(k)
             source.setting(STATE, s.toString())
-            source.setting(SENT, "{}")
+            for (k in SENT_KEYS) source.setting(k, "{}")
             source.setting(DIGESTS, "{}")
         }
     }
