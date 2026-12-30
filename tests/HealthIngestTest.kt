@@ -668,6 +668,8 @@ object HealthIngestTest {
 
             override fun ingested() = emptyMap<String, IngestMark>()
 
+            override fun pendingCount(parserVersion: Int) = 0
+
             override fun raw(idHex: String, crc: Long): ByteArray? = null
 
             override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {}
