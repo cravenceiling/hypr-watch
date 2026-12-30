@@ -49,12 +49,14 @@ export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
     return payload;
   }
 };
-export type TransportDependencies={pairing:()=>Pairing|null;save:(pairing:Pairing)=>void;discover:()=>Promise<Candidate[]>;lan:typeof lanRequest;usb:ApiCall;usbAvailable:()=>boolean;mode:()=>string};
+export type TransportDependencies={pairing:()=>Pairing|null;save:(pairing:Pairing)=>void;discover:typeof discover;lan:typeof lanRequest;usb:ApiCall;usbAvailable:()=>boolean;mode:()=>string};
 // Keyed by phone address: the phone allows two sockets per computer address.
 const lanQueues=new Map<string,{active:number;waiting:((error?:LanError)=>void)[]}>();
 const OUTAGE_CODES=['ECONNREFUSED','ETIMEDOUT','EHOSTUNREACH','EHOSTDOWN','ENETUNREACH'];
 export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall {
   const deps={pairing:readPairing,save:savePairing,discover,lan:lanRequest,usb:usbCall,usbAvailable,mode:()=>process.env.HYPR_WATCH_TRANSPORT??'auto',...overrides};
+  // Still try the saved address on every call; only repeat a failed search after 30 seconds.
+  let missed:{phone_id:string;at:number}|undefined;
   return async(path,method='GET',data,timeout=40)=>{
     if(path.startsWith('notes/')) noteId.parse(path.slice('notes/'.length));
     const mode=deps.mode();
@@ -82,7 +84,7 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
           try {
             connectTimeout=reset?deadline-performance.now():undefined;
             const result=await deps.lan(record,{path:'/api/'+path,method,data,timeout,pin:paired.spki_sha256_hex,token:paired.token,connectTimeout});
-            deps.save({...record,last_success_at:new Date().toISOString()});return result.body;
+            missed=undefined;deps.save({...record,last_success_at:new Date().toISOString()});return result.body;
           } catch(error) {
             // A retry the budget cut short times out because the phone stayed busy, not because it went away.
             if(reset && connectTimeout!==undefined && connectTimeout<1000 && error instanceof LanError && error.kind==='connect' && errorCode(error)==='ETIMEDOUT') throw reset;
@@ -107,14 +109,21 @@ export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall 
     try { return await request(paired); }
     catch(error) {
       if (!(error instanceof LanError) || error.kind!=='connect' || error.requestWritten) throw error;
-      let candidates:Candidate[];
-      try { candidates=await deps.discover(); } catch { candidates=[]; }
+      const since=missed?.phone_id===paired.phone_id?performance.now()-missed.at:Infinity;
+      let candidates:Candidate[]=[];
+      if(since>=30000) {
+        try { candidates=await deps.discover(2000,paired.phone_id); } catch {}
+        if(!candidates.some(c=>c.phone_id===paired.phone_id)) missed={phone_id:paired.phone_id,at:performance.now()};
+      }
       for(const found of candidates.filter(c=>c.phone_id===paired.phone_id)) {
         const updated={...paired,host:found.host,port:found.port};
         try { return await request(updated); }
         catch(retry) { if (!(retry instanceof LanError) || retry.kind!=='connect' || retry.requestWritten) throw retry; }
       }
-      if(mode==='lan' || !deps.usbAvailable()) throw new LanError(`The paired phone ${paired.phone_name} is unreachable on Wi-Fi. Check that it is on the same network and Allow agents on Wi-Fi is enabled.`,'connect',false);
+      if(mode==='lan' || !deps.usbAvailable()) {
+        const searched=since<30000?` The last Wi-Fi search, ${Math.round(since/1000)} s ago, did not find it; the next one runs in ${Math.ceil((30000-since)/1000)} s.`:'';
+        throw new LanError(`The paired phone ${paired.phone_name} is unreachable on Wi-Fi.${searched} Check that it is on the same network and Allow agents on Wi-Fi is enabled.`,'connect',false);
+      }
       return deps.usb(path,method,data,timeout);
     }
   };
