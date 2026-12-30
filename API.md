@@ -81,6 +81,17 @@ note-specific attention; normal successful state is `synced`.
 `watch_full`, `needs_watch_title` and `watch_changed` require user attention.
 `watch_changed` prevents overwriting a reminder whose recorded identity changed.
 
+`GET /notes` on the loopback listener returns `{notes: [...]}` with an opaque
+`ETag` header. Send that value in `If-None-Match` on later reads. An unchanged
+list answers `304 Not Modified` with the same ETag and no body; keep the list
+from the previous 200 response. Weak validators, comma-separated validators
+and `*` are accepted. Every stored note write invalidates the tag, including
+creation, edits, deletion, completion and watch sync state changes. Restarting
+the service also invalidates it. The ETag and list describe the same snapshot.
+Without `If-None-Match`, the response is always 200 with the full list.
+Wi-Fi clients continue to receive 200 with the full list and do not need to
+send conditional headers. `/export` is unchanged.
+
 ## Status and connection
 
 `/status` returns `watch`, `sync`, `notes_sync`, `health`, `notes_count`,
@@ -545,6 +556,9 @@ these differences:
   failures from one address within a minute, its connections are closed
   unanswered until that minute ends.
 - `/status` reads `connection: "Wi-Fi (TLS)"`.
+- A successful JSON reply of at least 64 KiB is gzipped (`Content-Encoding:
+  gzip`) when the request's `Accept-Encoding` allows it and gzip makes it
+  smaller; every other reply is plain.
 - At most 8 connections at once and 2 per remote address (one more is
   closed), 10 seconds for the TLS handshake, then 4 seconds for the request
   line and headers, and 40 seconds between body reads. A
