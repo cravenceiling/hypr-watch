@@ -79,6 +79,19 @@ object FeaturesTest {
         FeatureRig(late)
         refuses("No registration after install") { late.host.on(9, 2) {} }
 
+        // Install runs on the main thread while health.db may upgrade; another thread, a location fix say, may read meanwhile.
+        var other: JSONObject? = null
+        val saved = MemSettings().apply { values["feature.probe.config"] = "{\"unit\":\"c\"}" }
+        FeatureRig(
+            Probe(install = { h ->
+                refuses("No settings read on the installing thread") { h.settings.get("config") }
+                refuses("No settings write on the installing thread") { h.settings.put("config", JSONObject()) }
+                Thread { other = h.settings.get("config") }.apply { start() }.join()
+            }),
+            settings = saved,
+        )
+        check(other?.getString("unit") == "c", "Another thread reads a setting during install: $other")
+
         val order = ArrayList<String>()
         val rig = FeatureRig(
             Probe("first", connect = { order.add("first"); throw IOException("boom") }),
@@ -297,6 +310,25 @@ object FeaturesTest {
         check(deadLink.isDone, "A stale run is stopped when its link is gone even before the disconnect hook")
         rig.connect()
         check(health.sync() !== deadLink, "A stale dead-link capture never blocks the next connection")
+
+        // Linked but no capture has listed today yet (the connect hook did not run here).
+        val fresh = HealthFeature(MemHealthStore(), { _, _ -> JSONObject() }, { JSONObject() }) { HealthCaptureTest.DAY }
+        val r2 = FeatureRig(fresh)
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-24")
+        check(r2.take().isEmpty(), "A read while disconnected starts no capture")
+        r2.watch.connected = true
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-23")
+        check(r2.take().isEmpty(), "A read of past days starts no capture")
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=9999")
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-99")
+        check(r2.take().isEmpty(), "A malformed date starts no capture")
+        r2.call("GET", "/api/health/days?from=2026-10-01&to=2026-10-24")
+        check(r2.take() == listOf(HealthCaptureTest.TODAY), "A read that includes today lists today's files")
+        fresh.capture.onList(1, ByteArray(0))
+        fresh.capture.onList(2, ByteArray(0))
+        r2.take()
+        r2.call("GET", "/api/health/sleep/night?date=2026-10-24")
+        check(r2.take().isEmpty() && fresh.capture.status().getString("state") == "idle", "Within 15 minutes of that capture a read starts none")
     }
 
     /** The export's routes and status through HealthFeature; HealthConnectExportTest covers the export itself. */
