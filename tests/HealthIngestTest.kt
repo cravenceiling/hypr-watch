@@ -139,6 +139,8 @@ class SqlHealth(val sql: JdbcSql = JdbcSql(), create: Boolean = true) : TestHeal
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = tables.forEachMinute(from, to, block)
 
+    override fun minuteHours(from: String, to: String) = tables.minuteHours(from, to)
+
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = tables.sleepSessions(from, to, limit, includeSignals)
 
     override fun manualSamples(from: String, to: String, limit: Int) = tables.manualSamples(from, to, limit)
@@ -247,6 +249,7 @@ object HealthIngestTest {
         watermark()
         concurrentSaves()
         HealthTablesTest.run(::eq)
+        totalsInChunks()
         if (failures > 0) {
             System.err.println("$failures of $checks health ingest checks failed")
             exitProcess(1)
@@ -784,6 +787,52 @@ object HealthIngestTest {
         HealthIngest(rebuilt).runNow { 1 }
         eq(snapshot(reader), snapshot(rebuilt), "rows equal a rebuild")
         for (s in listOf("", "-wal", "-shm")) java.io.File(path + s).delete()
+    }
+
+    /**
+     * Each chunk of the totals build is its own task on the ingest thread, so a sync queued during one
+     * runs before the next; a failed chunk ends the chain, and the next pass starts it again.
+     */
+    private fun totalsInChunks() {
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        val go = java.util.concurrent.Semaphore(0)
+        var left = 3
+        var chunks = 0
+        val ingest = HealthIngest(object : HealthIngest.Store {
+            override fun lastSeq() = 0L
+
+            override fun versions(after: Long, through: Long) = emptyList<FileVersion>().also { events.add("pass") }
+
+            override fun ingested(after: Long, through: Long) = emptyMap<String, IngestMark>()
+
+            override fun pendingCount(parserVersion: Int, after: Long, through: Long) = 0
+
+            override fun raw(idHex: String, crc: Long): ByteArray? = null
+
+            override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {}
+
+            override fun forgetIngested() {}
+
+            override fun buildPendingMinuteHours(): Boolean {
+                go.acquire()
+                if (++chunks == 2) {
+                    events.add("failed chunk")
+                    throw IllegalStateException("disk I/O error")
+                }
+                events.add("chunk")
+                return --left > 0
+            }
+        })
+        ingest.buildTotals()
+        repeat(4) {
+            val sync = ingest.sync(emptySet())
+            go.release()
+            sync.get()
+        }
+        eq(events, listOf("chunk", "pass", "failed chunk", "pass", "chunk", "pass", "chunk", "pass"),
+            "syncs run between the chunks of the totals build; the pass after a failed chunk resumes it, and it stops when none are left")
+        eq(ingest.status().getString("last_error"), "Ingest failed: disk I/O error", "a failed chunk shows in the status")
+        ingest.shutdown()
     }
 
     private fun syncScope(make: () -> TestHealth) {

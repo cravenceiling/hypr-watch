@@ -24,9 +24,9 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
     // getWritableDatabase() takes this object's lock, which save() holds while waiting for SQLite's
     // write connection. Resolving it per statement inside an ingest transaction would deadlock, so
     // resolve it once and reuse it.
-    @Volatile private var database: SQLiteDatabase? = null
+    private val database = OpenOnce(this) { writableDatabase }
 
-    private fun db(): SQLiteDatabase = database ?: synchronized(this) { database ?: writableDatabase.also { database = it } }
+    private fun db(): SQLiteDatabase = database.get()
 
     // Every method runs inside open(): close() waits for those already running, and later calls
     // throw instead of reopening the database.
@@ -55,6 +55,11 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
         } finally {
             gate.writeLock().unlock()
         }
+    }
+
+    /** Opens health.db, upgrading it first if needed, so the calls after it never wait on that. */
+    fun open() {
+        open { db() }
     }
 
     /** A consistent copy for a backup: holding the gate's write lock keeps every other call out meanwhile. */
@@ -119,12 +124,16 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun forgetIngested() = open { tables.forgetIngested() }
 
+    override fun buildPendingMinuteHours(): Boolean = open { tables.buildPendingMinuteHours() }
+
     override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) =
         open { tables.replace(idHex, mark, rows, outcome, at) }
 
     override fun dailySummaries(from: String, to: String): List<DailyRow> = open { tables.dailySummaries(from, to) }
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = open { tables.forEachMinute(from, to, block) }
+
+    override fun minuteHours(from: String, to: String): List<MinuteHour>? = open { tables.minuteHours(from, to) }
 
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean): List<SleepRow> = open { tables.sleepSessions(from, to, limit, includeSignals) }
 

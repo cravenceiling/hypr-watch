@@ -21,6 +21,10 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
     // A request still running when the service stops must not reopen the file a restore is replacing.
     private var closed = false
 
+    // A new store also invalidates lists held across a service restart or database restore.
+    private val listEpoch = UUID.randomUUID().toString()
+    private var listRevision = 0L
+
     @Synchronized
     override fun close() {
         closed = true
@@ -51,14 +55,33 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
     }
 
     @Synchronized
-    fun list(): JSONArray {
+    fun list(): JSONArray = rows("")
+
+    /** The notes a sync cycle acts on, in list() order: linked to a watch reminder, or wanted on the watch. */
+    @Synchronized
+    fun listSyncable(): JSONArray = rows("WHERE watch_id IS NOT NULL OR (watch_enabled<>0 AND done=0) ")
+
+    private fun rows(where: String): JSONArray {
         val a = JSONArray()
-        readableDatabase.rawQuery("SELECT * FROM notes ORDER BY done,updated_at DESC", null).use { c ->
+        readableDatabase.rawQuery("SELECT * FROM notes ${where}ORDER BY done,updated_at DESC", null).use { c ->
             while (c.moveToNext()) {
                 a.put(row(c))
             }
         }
         return a
+    }
+
+    @Synchronized
+    fun count(): Int = readableDatabase.rawQuery("SELECT count(*) FROM notes", null).use { c ->
+        c.moveToFirst()
+        c.getInt(0)
+    }
+
+    @Synchronized
+    fun list(ifNoneMatch: String?): Pair<String, JSONArray?> {
+        val etag = "\"notes-$listEpoch-$listRevision\""
+        val unchanged = ifNoneMatch?.split(',')?.any { it.trim().removePrefix("W/") == etag || it.trim() == "*" } == true
+        return etag to if (unchanged) null else list()
     }
 
     private fun row(c: Cursor): JSONObject {
@@ -109,6 +132,7 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
         } else {
             writableDatabase.update("notes", v, "id=?", arrayOf(noteId))
         }
+        listRevision++
         return get(noteId)
     }
 
@@ -118,7 +142,7 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
         if (rid == null) v.putNull("watch_id") else v.put("watch_id", rid)
         if (fingerprint == null) v.putNull("watch_fingerprint") else v.put("watch_fingerprint", fingerprint)
         v.put("watch_state", state)
-        writableDatabase.update("notes", v, "id=?", arrayOf(id))
+        if (writableDatabase.update("notes", v, "id=?", arrayOf(id)) > 0) listRevision++
     }
 
     @Synchronized
@@ -129,12 +153,12 @@ class NotesStore(c: Context) : SQLiteOpenHelper(c, "notes.db", null, VERSION) {
         v.putNull("watch_fingerprint")
         v.put("watch_state", "completed_on_watch")
         v.put("updated_at", System.currentTimeMillis())
-        writableDatabase.update("notes", v, "id=?", arrayOf(id))
+        if (writableDatabase.update("notes", v, "id=?", arrayOf(id)) > 0) listRevision++
     }
 
     @Synchronized
     fun delete(id: String) {
-        writableDatabase.delete("notes", "id=?", arrayOf(id))
+        if (writableDatabase.delete("notes", "id=?", arrayOf(id)) > 0) listRevision++
     }
 
     @Synchronized
