@@ -73,11 +73,24 @@ features run one at a time each and two at once in all; retry when it
 finishes); 411 means a chunked body (send Content-Length); 413 means a body
 over 100,000 bytes; 503 means an unavailable/interrupted operation. Errors are
 `{"error": "..."}`.
+The request line and headers must finish within 4 seconds of starting to read
+the request. Bodies retain the 40-second timeout between reads.
 A started sync response is not a completion acknowledgement. Poll `/sync`
 until `state` is `done` or `failed`. Inspect each note's `watch_state` for
 note-specific attention; normal successful state is `synced`.
 `watch_full`, `needs_watch_title` and `watch_changed` require user attention.
 `watch_changed` prevents overwriting a reminder whose recorded identity changed.
+
+`GET /notes` on the loopback listener returns `{notes: [...]}` with an opaque
+`ETag` header. Send that value in `If-None-Match` on later reads. An unchanged
+list answers `304 Not Modified` with the same ETag and no body; keep the list
+from the previous 200 response. Weak validators, comma-separated validators
+and `*` are accepted. Every stored note write invalidates the tag, including
+creation, edits, deletion, completion and watch sync state changes. Restarting
+the service also invalidates it. The ETag and list describe the same snapshot.
+Without `If-None-Match`, the response is always 200 with the full list.
+Wi-Fi clients continue to receive 200 with the full list and do not need to
+send conditional headers. `/export` is unchanged.
 
 ## Status and connection
 
@@ -393,8 +406,11 @@ hours, previews for seven days under Android's cache directory. Offline reads
 may use metadata up to seven days old. Downloads always refresh signed URLs,
 check the exact size and MD5, and parse the v2 header and matching face ID
 before the existing upload flow starts. Binaries stay in memory until the upload ends.
-Preview URLs come from the requested catalog entry and only the known Xiaomi
-preview CDN is accepted; redirects and caller-supplied URLs are refused.
+Preview URLs come from the face's entry on one of the last two catalog pages
+while that page is fresh for the same firmware, otherwise from its detail. Only
+the known Xiaomi preview CDN is accepted; redirects and caller-supplied URLs are
+refused. The phone makes at most three catalog requests at once, previews at
+most two of them, so a list, detail or install never waits behind previews.
 The page contacts Xiaomi only while Watch faces is open. Missing catalog
 IDs are cached for 24 hours and missing previews for the page session.
 An installed ID can use that same preview route; an unmatched ID shows its
@@ -543,8 +559,12 @@ these differences:
   failures from one address within a minute, its connections are closed
   unanswered until that minute ends.
 - `/status` reads `connection: "Wi-Fi (TLS)"`.
+- A successful JSON reply of at least 64 KiB is gzipped (`Content-Encoding:
+  gzip`) when the request's `Accept-Encoding` allows it and gzip makes it
+  smaller; every other reply is plain.
 - At most 8 connections at once and 2 per remote address (one more is
-  closed), 10 seconds for the TLS handshake, 40 seconds between reads. A
+  closed), 10 seconds for the TLS handshake, then 4 seconds for the request
+  line and headers, and 40 seconds between body reads. A
   connection that hasn't sent an authenticated, allowed request 15 seconds
   after it was accepted is closed, however slowly it sends.
 - A request that fails in any way, a body nested deeply enough to overflow

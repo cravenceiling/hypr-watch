@@ -20,9 +20,10 @@ import java.util.concurrent.TimeUnit
 
 /**
  * One SPP connection: socket, handshake and reminder decoding. [session] decides which thread runs what.
- * [reconnect] hears when the link comes up and goes down.
+ * [reconnect] hears when the link comes up and goes down. [openHealth] runs on the commands thread
+ * before any connect.
  */
-class WatchConnection(private val context: Context, features: Features, private val reconnect: WatchReconnect) {
+class WatchConnection(private val context: Context, features: Features, private val reconnect: WatchReconnect, openHealth: () -> Unit) {
     private val commands = Executors.newSingleThreadExecutor()
     private val timers = Executors.newSingleThreadScheduledExecutor()
     private val timer = WatchTimer(::after)
@@ -35,6 +36,12 @@ class WatchConnection(private val context: Context, features: Features, private 
         if (reconnect.connected()) {
             state = "connected"
             handshake?.complete(null)
+            // On the reader thread: a throw here would fail the link that just came up.
+            try {
+                onAuthenticated?.invoke()
+            } catch (e: Exception) {
+                log("Couldn't start notes sync after connecting: ${e.message ?: e.javaClass.simpleName}")
+            }
         } else {
             handshake?.complete(null)
             val seen = socket
@@ -59,9 +66,14 @@ class WatchConnection(private val context: Context, features: Features, private 
     @Volatile private var sessionConfig = ""
     private lateinit var crypto: WatchCrypto
 
+    /** Runs after the link accepts reminder commands; must not block the reader. */
+    var onAuthenticated: (() -> Unit)? = null
+
     // Last, once every field a feature callback can reach is set: [session] reads [auth].
     init {
         session.install()
+        // Connect hooks read health.db on the reader thread, so a connect waits for its upgrade here instead.
+        commands.execute { guard("Opening health.db") { openHealth() } }
     }
 
     fun status(): JSONObject =
