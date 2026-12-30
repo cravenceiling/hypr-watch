@@ -274,9 +274,7 @@ class AgentLan(private val context: Context, private val serve: (method: String,
                 acquire(45_000)
             }
             s.soTimeout = 40_000
-            val input = s.inputStream
-            val out = s.outputStream
-            Http.serve(input, out) { head -> api.handle(head, input, out, ip, spki, { authenticated.set(true) }, serve) }
+            Http.serve(s) { head, input, out -> api.handle(head, input, out, ip, spki, { authenticated.set(true) }, serve) }
         } catch (ignored: Throwable) {
             // Any failure, an Error too, ends this request only; the service and its other sockets carry on.
         } finally {
