@@ -124,6 +124,15 @@ phone-clock `first_seen` sorts below the newest. A storage error leaves the id
 pending for the next pass; only parse outcomes are recorded. Every file keeps its own rows; reads pick a
 winner per key by file rank, and per night by finished, then SLEEP over
 SLEEP_STAGES, then rank. Raising the parser version re-ingests all files.
+Per local day and watch-clock hour, `health_minute_hours` holds the totals of
+the minute rows the reads show. The SQL that selects those rows also groups
+them, so the totals follow the same winner and import rules; each minute write
+rebuilds the dates it can change in its own transaction. Every schema upgrade
+empties them, and the ingest thread rebuilds them in 60-day chunks, newest
+first, one transaction each, resuming after a restart; a read uses the totals
+only when every day in its range is built. `/health/days` and 60-minute series
+read the totals; finer series, sleep nights and the Health Connect export read
+minutes.
 HealthApi serves the read routes. The health profile goes to the watch (8/0)
 only after the user saves one, and again on each connect.
 

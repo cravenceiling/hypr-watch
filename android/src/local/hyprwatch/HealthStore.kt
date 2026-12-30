@@ -122,12 +122,16 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
 
     override fun forgetIngested() = open { tables.forgetIngested() }
 
+    override fun buildPendingMinuteHours(): Boolean = open { tables.buildPendingMinuteHours() }
+
     override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) =
         open { tables.replace(idHex, mark, rows, outcome, at) }
 
     override fun dailySummaries(from: String, to: String): List<DailyRow> = open { tables.dailySummaries(from, to) }
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = open { tables.forEachMinute(from, to, block) }
+
+    override fun minuteHours(from: String, to: String): List<MinuteHour>? = open { tables.minuteHours(from, to) }
 
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean): List<SleepRow> = open { tables.sleepSessions(from, to, limit, includeSignals) }
 

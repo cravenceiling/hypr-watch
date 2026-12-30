@@ -145,6 +145,7 @@ class NotesService : Service() {
             export = HealthConnectExport(health.exportSource, HealthConnectWriter(this))
             ingest.onIngested = { export.request() }
             ingest.request()
+            ingest.buildTotals()
             // Resumes days an interrupted export left; does nothing while the export is off.
             export.request()
             phone = AndroidPhone(this)
