@@ -6,6 +6,9 @@ import java.io.IOException
 
 /** Scripted host stand-in for the Bluetooth connection, with injectable lost acknowledgements. */
 class WatchConnection {
+    @Volatile var state = "connected"
+    var onAuthenticated: (() -> Unit)? = null
+    var beforeReminders: (() -> Unit)? = null
     var items = JSONArray()
     var capacity = 20
     var creates = 0
@@ -20,11 +23,19 @@ class WatchConnection {
     private var listVisibleAt = 0L
     private var reads = 0L
 
-    fun status(): JSONObject = JSONObject().put("state", "connected")
+    fun status(): JSONObject = JSONObject().put("state", state)
+
+    fun authenticate() {
+        state = "connected"
+        onAuthenticated?.invoke()
+    }
 
     // Like the real connection, every list carries a received_at that differs from the previous read.
-    fun reminders(): JSONObject =
-        JSONObject().put("items", if (System.currentTimeMillis() < listVisibleAt) JSONArray() else JSONArray(items.toString())).put("capacity", capacity).put("received_at", ++reads)
+    fun reminders(): JSONObject {
+        beforeReminders?.invoke()
+        check(state == "connected")
+        return JSONObject().put("items", if (System.currentTimeMillis() < listVisibleAt) JSONArray() else JSONArray(items.toString())).put("capacity", capacity).put("received_at", ++reads)
+    }
 
     fun createSilent(t: String, s: Long): Long {
         creates++

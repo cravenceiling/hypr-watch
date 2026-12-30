@@ -20,6 +20,7 @@ class NotesSync(private val notes: NotesStore, private val watch: WatchConnectio
     private var reportedAt = 0L
 
     init {
+        watch.onAuthenticated = ::request
         worker.scheduleWithFixedDelay({ run() }, 3, 15, TimeUnit.SECONDS)
     }
 

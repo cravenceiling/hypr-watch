@@ -67,6 +67,7 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar:$sqlite_ja
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/host-tests" "$root"/tests/host/local/hyprwatch/*.kt "$src/NotesSync.kt" "$src/SyncGuards.kt" "$src/WatchSync.kt"
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.SyncTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesBatchTest
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesConnectTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesListTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.WatchSyncTest
 # Agents on Wi-Fi: pairing against the PC's vectors, agent tokens, and the LAN listener's routes and refusals.
