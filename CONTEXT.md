@@ -89,7 +89,14 @@ it.
 HealthCapture asks for today's (8/1) and past (8/2) file lists, then requests
 one file at a time (8/3). HealthStore keeps raw files in `health.db`, one row
 per file id and version; its SQL lives in HealthTables, which host tests run on
-real SQLite. A version is its exact bytes, keyed by its CRC-32, plus n * 2^32
+real SQLite. health.db opens, and runs any schema upgrade, on the ingest
+thread and the commands thread at service start, never on the main thread:
+features read no settings at install, and connects wait on the commands thread
+for the open. Meanwhile the server answers the page and the notes routes;
+health routes, health import, `/api/status` and a watch connect wait for it.
+A failed open is kept, so the upgrade runs once: every later health.db call
+fails at once with its error, and the service stops, as a failed start did.
+A version is its exact bytes, keyed by its CRC-32, plus n * 2^32
 for the n-th other bytes with the same CRC-32. A version fetched from the past
 list is `complete`.
 The watch sends the next file only after the previous one is acked (8/5), so
@@ -117,6 +124,15 @@ phone-clock `first_seen` sorts below the newest. A storage error leaves the id
 pending for the next pass; only parse outcomes are recorded. Every file keeps its own rows; reads pick a
 winner per key by file rank, and per night by finished, then SLEEP over
 SLEEP_STAGES, then rank. Raising the parser version re-ingests all files.
+Per local day and watch-clock hour, `health_minute_hours` holds the totals of
+the minute rows the reads show. The SQL that selects those rows also groups
+them, so the totals follow the same winner and import rules; each minute write
+rebuilds the dates it can change in its own transaction. Every schema upgrade
+empties them, and the ingest thread rebuilds them in 60-day chunks, newest
+first, one transaction each, resuming after a restart; a read uses the totals
+only when every day in its range is built. `/health/days` and 60-minute series
+read the totals; finer series, sleep nights and the Health Connect export read
+minutes.
 HealthApi serves the read routes. The health profile goes to the watch (8/0)
 only after the user saves one, and again on each connect.
 
@@ -231,7 +247,8 @@ verifies the result with a fresh list before binding an id. An interrupted
 write or initial capability probe is reconciled before any further writes. A
 full note cannot be deleted while either intent refers to it, and deletion
 checks run under the same store lock used by sync. Automatic cycles make one
-mutation to limit long Bluetooth stalls. A requested full sync repeats these
+mutation to limit long Bluetooth stalls. A cycle reads only notes linked to or
+wanted on the watch, and commits nothing when neither side changed. A requested full sync repeats these
 verified cycles until the batch is checked, including the second read for
 removals. Reads confirming a missing write, probe or reminder wait at least
 15 seconds before another cycle can count a missing read. Id, title, source, no-alert mode and write timestamp identify
@@ -239,6 +256,11 @@ bridge-owned tasks. Changes to those identity fields pause mutation.
 Completion is the supported exception: unchanged identity text/source/mode,
 completed status and a monotonic timestamp must survive a second read. Two
 authoritative reads confirm disappearance, including an empty final list.
+No watch push is known for a task changed on the wrist, so the cycle runs
+every 15 seconds while the screen is on, a change is under way, or an API
+caller asked within the last minute; otherwise it reads only every 5 minutes.
+Screen on, and a notes read over the API, read the list first (the API waits
+up to 5 seconds) when the last read is older than 15 seconds.
 
 UI saves use an optional revision precondition to avoid overwriting a note
 changed on another device. All full note data remains in the SQLite notes

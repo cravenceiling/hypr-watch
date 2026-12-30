@@ -178,13 +178,13 @@ object HealthImportTest {
         eq(store.tables.manualSamples("2026-01-02", "2026-01-02", 10).map { it.value }, listOf(70), "a watch sample in the same minute hides the imported one")
         eq(store.tables.workouts("2026-01-02", "2026-01-02", 10).map { it.sport }, listOf("free_training"), "an overlapping watch workout hides the imported one")
 
-        // Re-ingest at a new parser version: every watch file's rows are replaced, imported rows stay.
+        // Re-ingest at a new parser version, which an app update's restart runs: every watch file's rows are replaced, imported rows stay.
+        ingest.shutdown()
         store.tables.forgetIngested()
-        ingest.runNow()
+        HealthIngest(store) { HealthParseResult.Unsupported(watchId, "test") }.runNow()
         eq(store.sql.rows("SELECT COUNT(*) FROM health_minutes WHERE file_rank=${HealthTables.IMPORT_RANK}"), listOf("3"), "imported minutes survive a re-ingest")
         eq(store.sql.rows("SELECT COUNT(*) FROM health_sleep WHERE file_rank=${HealthTables.IMPORT_RANK}"), listOf("1"), "imported nights survive a re-ingest")
         eq(store.sql.rows("SELECT COUNT(*) FROM health_minutes WHERE file_rank=${watchId.rank}"), listOf("0"), "the re-ingested file's own rows were replaced")
-        ingest.shutdown()
 
         // Undo: only imported rows in the range go, watch rows stay.
         val watchRowsNow = dump(store, "file_rank>=0")
