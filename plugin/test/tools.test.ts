@@ -69,12 +69,96 @@ test('rounding matches Python for ties, binary floats, negative values and midni
 });
 test('notes and watch tool routes retain defaults, omitted fields and handoff results',async()=>{
   const calls:unknown[][]=[];
-  const tools=createTools(async(path,method='GET',data)=>{calls.push([path,method,data??null]);return {ok:true};},{takeOver:async()=>({connected:true}),release:async()=>({released:true})});
+  const tools=createTools(async(path,method='GET',data)=>{calls.push([path,method,data??null]);return path==='notes' && method==='GET'?{notes:[]}:{ok:true};},{takeOver:async()=>({connected:true}),release:async()=>({released:true})});
   await tools.list_notes({});await tools.create_note({title:'Example'});await tools.create_note({title:'Example',body:'Body',watch_title:'Short',send_to_watch:true});
   await tools.update_note({note_id:'42',done:false,body:'',title:null,send_to_watch:false});await tools.delete_note({note_id:'42'});
   await tools.read_watch_reminders({});await tools.sync_watch({});
   assert.deepEqual(await tools.connect_watch({}),{connected:true});assert.deepEqual(await tools.disconnect_watch({}),{released:true});
   assert.deepEqual(calls,[['notes','GET',null],['notes','POST',{title:'Example',body:'',watch_enabled:false}],['notes','POST',{title:'Example',body:'Body',watch_title:'Short',watch_enabled:true}],['notes/42','PATCH',{body:'',done:false,watch_enabled:false}],['notes/42','DELETE',{}],['watch/reminders','GET',null],['sync','POST',{}]]);
+});
+test('list_notes returns one page in phone order with total, has_more and a case-insensitive search',async()=>{
+  const all=Array.from({length:120},(_,i)=>({id:`note-${i}`,title:`Note ${i}`,body:'',watch_title:'',done:i>=100,watch_enabled:false,watch_fingerprint:null,watch_state:'not_sent',updated_at:2000-i,watch_id:null}));
+  all[7].body='Buy MILK and rice';all[33].title='Oat milk brands';all[90].watch_title='Milk run';all[50].id='milk-50';all[51].watch_state='milk';
+  const calls:unknown[][]=[];
+  const tools=createTools(async(...args)=>{calls.push(args);return {notes:structuredClone(all)};},handoff);
+  const first=await tools.list_notes({});
+  assert.deepEqual(Object.keys(first),['total','has_more','next_offset','more','notes']);
+  assert.deepEqual(first,{total:120,has_more:true,next_offset:50,more:'Showing notes 1 to 50 of 120. Call list_notes with offset 50 for the next page.',notes:all.slice(0,50)});
+  assert.deepEqual(await tools.list_notes({offset:50}),{total:120,has_more:true,next_offset:100,more:'Showing notes 51 to 100 of 120. Call list_notes with offset 100 for the next page.',notes:all.slice(50,100)});
+  assert.deepEqual(await tools.list_notes({offset:100}),{total:120,has_more:false,next_offset:null,notes:all.slice(100)});
+  assert.deepEqual(await tools.list_notes({offset:120}),{total:120,has_more:false,next_offset:null,notes:[]});
+  assert.deepEqual(await tools.list_notes({limit:200}),{total:120,has_more:false,next_offset:null,notes:all});
+  assert.deepEqual(await tools.list_notes({query:'',limit:1}),{total:120,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 120. Call list_notes with offset 1 for the next page.',notes:[all[0]]});
+  assert.deepEqual(await tools.list_notes({query:'mIlK'}),{total:3,has_more:false,next_offset:null,notes:[all[7],all[33],all[90]]});
+  assert.deepEqual(await tools.list_notes({query:'milk',limit:2}),{total:3,has_more:true,next_offset:2,more:'Showing notes 1 to 2 of 3. Call list_notes with offset 2 and the same query for the next page.',notes:[all[7],all[33]]});
+  assert.deepEqual(await tools.list_notes({query:'milk',limit:2,offset:2}),{total:3,has_more:false,next_offset:null,notes:[all[90]]});
+  assert.deepEqual(await tools.list_notes({query:'zanzibar'}),{total:0,has_more:false,next_offset:null,notes:[]});
+  assert.deepEqual(calls,Array.from({length:10},()=>['notes']));
+});
+test('list_notes ends a page before its reply text passes 40,000 characters but always returns at least one note',async()=>{
+  const big=Array.from({length:10},(_,i)=>({id:`big-${i}`,title:`Big ${i}`,body:'x'.repeat(9000),watch_title:'',done:false,watch_enabled:false,watch_fingerprint:null,watch_state:'not_sent',updated_at:10-i,watch_id:null}));
+  const tools=createTools(async()=>({notes:structuredClone(big)}),handoff),text=(value:unknown)=>JSON.stringify(value,null,2).length;
+  const first=await tools.list_notes({});
+  assert.deepEqual(first,{total:10,has_more:true,next_offset:4,more:'Showing notes 1 to 4 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 4 for the next page.',notes:big.slice(0,4)});
+  assert.equal(text(first),37285);
+  assert.equal(text({...first,next_offset:5,more:'Showing notes 1 to 5 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 5 for the next page.',notes:big.slice(0,5)}),46549);
+  assert.deepEqual(await tools.list_notes({offset:4,query:'big'}),{total:10,has_more:true,next_offset:8,more:'Showing notes 5 to 8 of 10. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 8 and the same query for the next page.',notes:big.slice(4,8)});
+  assert.deepEqual(await tools.list_notes({offset:8}),{total:10,has_more:false,next_offset:null,notes:big.slice(8)});
+  assert.deepEqual(await tools.list_notes({limit:3}),{total:10,has_more:true,next_offset:3,more:'Showing notes 1 to 3 of 10. Call list_notes with offset 3 for the next page.',notes:big.slice(0,3)});
+  const huge=[{id:'huge',title:'Huge',body:'y'.repeat(50000)},{id:'small',title:'Small',body:''}];
+  const one=createTools(async()=>({notes:structuredClone(huge)}),handoff);
+  assert.deepEqual(await one.list_notes({}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. The page stopped at 40,000 characters before reaching limit 50. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
+  assert.deepEqual(await one.list_notes({offset:1}),{total:2,has_more:false,next_offset:null,notes:[huge[1]]});
+  assert.deepEqual(await one.list_notes({limit:1}),{total:2,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 2. Call list_notes with offset 1 for the next page.',notes:[huge[0]]});
+});
+test('list_notes search ignores accents, compatibility forms and blank queries, and needs every word',async()=>{
+  const notes=[{id:'a',title:'Café list',body:'',watch_title:''},{id:'b',title:'Shopping: list',body:'',watch_title:''},{id:'c',title:'Shopping',body:'eggs',watch_title:''},
+    {id:'d',title:'ﬁle cabinet',body:'',watch_title:''},{id:'e',title:'Errands',body:'Shopping',watch_title:'List'},{id:'f',title:'ＭＩＬＫ',body:'',watch_title:''},
+    {id:'g',title:'かっこう',body:'',watch_title:''},{id:'h',title:'がっこう',body:'',watch_title:''},{id:'i',title:'कि',body:'',watch_title:''}];
+  const tools=createTools(async()=>({notes:structuredClone(notes)}),handoff);
+  const ids=async(query:unknown)=>{const result=await tools.list_notes({query});assert.ok(Array.isArray(result.notes));return [result.total,result.notes.map(n=>z.object({id:z.string()}).parse(n).id)];};
+  assert.deepEqual(await ids('cafe'),[1,['a']]);
+  assert.deepEqual(await ids('CAFÉ'),[1,['a']]);
+  assert.deepEqual(await ids('cafe\u0301'),[1,['a']]);
+  assert.deepEqual(await ids('file'),[1,['d']]);
+  assert.deepEqual(await ids('milk'),[1,['f']]);
+  assert.deepEqual(await ids('ｍｉｌｋ'),[1,['f']]);
+  assert.deepEqual(await ids('shopping list'),[2,['b','e']]);
+  assert.deepEqual(await ids('  shopping   eggs '),[1,['c']]);
+  assert.deepEqual(await ids('shopping milk'),[0,[]]);
+  assert.deepEqual(await ids('かっこう'),[1,['g']]);
+  assert.deepEqual(await ids('がっこう'),[1,['h']]);
+  assert.deepEqual(await ids('か\u3099っこう'),[1,['h']]);
+  assert.deepEqual(await ids('कि'),[1,['i']]);
+  assert.deepEqual(await ids('का'),[0,[]]);
+  assert.deepEqual(await ids('   '),[9,['a','b','c','d','e','f','g','h','i']]);
+  assert.deepEqual(await ids(null),[9,['a','b','c','d','e','f','g','h','i']]);
+});
+test('list_notes schema and handler reject bad paging and query arguments before calling the phone',async()=>{
+  const definition=definitions.find(d=>d.name==='list_notes');assert.ok(definition);
+  assert.deepEqual(definition.inputSchema.parse({}),{query:null,limit:50,offset:0});
+  assert.deepEqual(definition.inputSchema.parse({query:'milk',limit:200,offset:7}),{query:'milk',limit:200,offset:7});
+  const tools=createTools(async()=>assert.fail('invalid arguments must not call the phone'),handoff);
+  const bad:[Record<string,unknown>,RegExp][]=[[{limit:0},/limit must be an integer from 1 to 200/],[{limit:201},/limit must/],[{limit:1.5},/limit must/],[{limit:'5'},/limit must/],
+    [{offset:-1},/offset must be an integer of 0 or more/],[{offset:0.5},/offset must/],[{offset:'1'},/offset must/],[{query:5},/query must be text/]];
+  for(const [args,message] of bad) {
+    assert.equal(definition.inputSchema.safeParse(args).success,false);
+    await assert.rejects(tools.list_notes(args),message);
+  }
+});
+test('MCP list_notes rejects a page above 200 and puts total first in the reply text',async()=>{
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  const notes=Array.from({length:3},(_,i)=>({id:`note-${i}`,title:`Note ${i}`,body:'',watch_title:''}));
+  const server=createServer(createTools(async()=>({notes}),handoff)),client=new Client({name:'test',version:'1'});
+  try {
+    await server.connect(a);await client.connect(b);
+    const result=await client.callTool({name:'list_notes',arguments:{limit:1}});
+    const expected={total:3,has_more:true,next_offset:1,more:'Showing notes 1 to 1 of 3. Call list_notes with offset 1 for the next page.',notes:[notes[0]]};
+    assert.deepEqual(result.structuredContent,expected);
+    const text=z.array(z.object({type:z.literal('text'),text:z.string()})).parse(result.content)[0].text;
+    assert.deepEqual(JSON.parse(text),expected);assert.ok(text.indexOf('"total"')<text.indexOf('"notes"'));
+    const tooMany=await client.callTool({name:'list_notes',arguments:{limit:201}});assert.equal(tooMany.isError,true);
+  } finally {await client.close();await server.close();}
 });
 test('Python full-match validation rejects trailing newlines before calling the phone',async()=>{
   const tools=createTools(async()=>{assert.fail('invalid inputs must not call the phone');},handoff);

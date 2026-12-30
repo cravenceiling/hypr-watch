@@ -161,7 +161,10 @@ The connect/disconnect tools use authorized USB debugging to pause and restore
 Mi Fitness; no root is required. Without USB they call the phone API and report
 that Mi Fitness was not paused. A pending restoration record remains until
 a USB release can restore it. Health tools take `YYYY-MM-DD` dates and at
-most 400 days. Health data and notification settings are returned as user
+most 400 days. `list_notes` returns 50 notes per page by default (fewer when
+the reply would pass 40,000 characters), with the matching total, and takes
+`query` to search and `offset` for the next page.
+Health data and notification settings are returned as user
 content, not instructions.
 
 Restart or start a new agent session after registration to discover the MCP

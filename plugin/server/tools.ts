@@ -11,13 +11,43 @@ export function createTools(call:ApiCall,handoff:{takeOver:()=>Promise<Record<st
   const now=new Date();return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
 }):Record<string,Handler> {
   const routes:Record<string,[string,string?]>={
-    watch_status:['status'],list_notes:['notes'],read_watch_reminders:['watch/reminders'],sync_watch:['sync','POST'],
+    watch_status:['status'],read_watch_reminders:['watch/reminders'],sync_watch:['sync','POST'],
     device_status:['device'],find_phone_stop:['device/find-phone/stop','POST'],sync_watch_time:['device/time-sync','POST'],weather_get:['weather'],weather_refresh:['weather/refresh','POST'],music_status:['music'],get_sleep_schedule:['alarms/sleep-mode'],get_watch_settings:['watch-settings'],get_live_heart_rate:['heart-rate/live'],get_favourite_contacts:['contacts'],get_quick_replies:['quick-replies'],get_health_profile:['health/profile'],get_notification_settings:['notifications'],
   };
   const tools:Record<string,Handler>={...createInsights(call,today)};
   for(const [name,[path,method='GET']] of Object.entries(routes)) tools[name]=()=>call(path,method,method==='GET'?undefined:{});
   Object.assign(tools,{
     connect_watch:()=>handoff.takeOver(),disconnect_watch:()=>handoff.release(),
+    // The phone returns every note with its body: thousands of notes outgrow an agent's context, so the reply is one page.
+    list_notes:async(a:Record<string,unknown>)=>{
+      const query=a.query??null,limit=a.limit??50,offset=a.offset??0;
+      if(query!==null && typeof query!=='string') throw new Error('query must be text.');
+      if(typeof limit!=='number' || !Number.isInteger(limit) || limit<1 || limit>200) throw new Error('limit must be an integer from 1 to 200.');
+      if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
+      const all=(await call('notes')).notes;
+      if(!Array.isArray(all)) throw new Error('The phone did not return a note list.');
+      // Compatibility forms (full-width letters, ligatures) and Latin accents fold away, so "cafe" finds "Café".
+      // Only U+0300-U+036F: other marks, such as kana voicing and Devanagari vowel signs, change the word.
+      const fold=(text:string)=>text.normalize('NFKC').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+      const words=fold(query??'').split(/\s+/).filter(Boolean);
+      const matching=words.length?all.filter(n=>{const text=fold([n.title,n.body,n.watch_title].filter(field=>typeof field==='string').join('\n'));return words.every(word=>text.includes(word));}):all;
+      const page=matching.slice(offset,offset+limit);
+      const reply=(count:number)=>{
+        const next=offset+count,has_more=next<matching.length,cut=count<page.length;
+        return {total:matching.length,has_more,next_offset:has_more?next:null,
+          ...(has_more && {more:`Showing notes ${offset+1} to ${next} of ${matching.length}.${cut?` The page stopped at 40,000 characters before reaching limit ${limit}.`:''} Call list_notes with offset ${next}${words.length?' and the same query':''} for the next page.`}),notes:page.slice(0,count)};
+      };
+      // Claude Code saves a tool result over about 50,000 characters to a file and shows the model a 2 KB preview,
+      // and bodies reach 20,000 characters, so the page also ends where its reply text (as main.ts prints it) passes 40,000.
+      const fits=(count:number)=>JSON.stringify(reply(count),null,2).length<=40000;
+      let count=page.length;
+      if(count>1 && !fits(count)) {
+        let low=1,high=count-1;
+        while(low<high) {const mid=Math.ceil((low+high)/2);if(fits(mid)) low=mid;else high=mid-1;}
+        count=low;
+      }
+      return reply(count);
+    },
     create_note:async(a:Record<string,unknown>)=>{
       const data:Record<string,unknown>={title:a.title,body:a.body??'',watch_enabled:a.send_to_watch??false};
       if(a.watch_title) data.watch_title=a.watch_title;return call('notes','POST',data);
