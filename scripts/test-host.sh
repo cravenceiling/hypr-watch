@@ -27,9 +27,10 @@ fi
 kotlinc -jvm-target 17 -Werror -d "$root/build/tests/protocol" "$src/Proto.kt" "$src/Frames.kt" "$src/WatchCrypto.kt" "$root/tests/ProtocolTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/protocol:$kotlin_stdlib" local.hyprwatch.ProtocolTest
 # Watch features are Android-free *Feature.kt files; each tests/features/*Test.kt object runs here.
-# HealthFeature serves the Health Connect export's routes, so the export and the health rows it reads compile here too.
+# HealthFeature serves the Health Connect export's routes, so the export and the health rows it reads compile here too,
+# and HealthTables on real SQLite for the startup test's upgrade.
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/tests/link" "$src/Proto.kt" "$src/Frames.kt" "$src/HealthCapture.kt" \
- "$src/HealthConnectExport.kt" "$src/HealthApi.kt" "$src/HealthSleepScore.kt" "$src/HealthIngest.kt" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt \
+ "$src/HealthTables.kt" "$src/HealthImport.kt" "$root/tests/JdbcSql.kt" "$src/HealthConnectExport.kt" "$src/HealthApi.kt" "$src/HealthSleepScore.kt" "$src/HealthIngest.kt" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt \
  "$src/WatchNotifications.kt" "$src/WatchFaceStore.kt" "$src/DataUpload.kt" "$src/WatchSession.kt" "$src/WatchAuth.kt" "$src/WatchCrypto.kt" "$src/Http.kt" "$src/Phone.kt" "$src"/*Feature.kt "$src/WatchReconnect.kt" "$src/LinkGuards.kt" \
  "$root/tests/LinkTest.kt" "$root/tests/HealthCaptureTest.kt" "$root/tests/SessionTest.kt" "$root/tests/ReconnectTest.kt" "$root"/tests/features/*.kt
 "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.LinkTest
@@ -37,7 +38,7 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root
 "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.SessionTest
 "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.ReconnectTest
 for t in "$root"/tests/features/*Test.kt; do
- "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$kotlin_stdlib" "local.hyprwatch.$(basename "$t" .kt)"
+ "$jdk/bin/java" -cp "$root/build/tests/link:$root/build/tests/json.jar:$sqlite_jar:$kotlin_stdlib" "local.hyprwatch.$(basename "$t" .kt)"
 done
 kotlinc -jvm-target 17 -Werror -d "$root/build/tests/health" "$src/HealthFileId.kt" "$src"/HealthParsers*.kt "$root/tests/HealthParsersTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/health:$kotlin_stdlib" local.hyprwatch.HealthParsersTest
