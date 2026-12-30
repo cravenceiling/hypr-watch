@@ -8,6 +8,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.Semaphore
+import java.util.zip.Deflater
+import java.util.zip.GZIPOutputStream
 
 /** HTTP/1.1 framing for the loopback API, apart from Android so host tests drive it. */
 object Http {
@@ -45,6 +47,7 @@ object Http {
     }
 
     private val QUERY_NAME = Regex("[a-z_]{1,32}")
+    private val ENCODING_QUALITY = Regex("q=(0(\\.[0-9]{0,3})?|1(\\.0{0,3})?)", RegexOption.IGNORE_CASE)
 
     /** `a=1&b=2` without percent-decoding: every accepted value is plain ASCII. */
     fun parseQuery(raw: String): Map<String, String> {
@@ -77,7 +80,7 @@ object Http {
      * An authorized request: reads its body under [bodyPermit], runs [route] with the body as JSON,
      * or, for a large-body route, `{}` and the bytes (never one more String copy), and answers.
      */
-    fun answer(head: Head, input: InputStream, out: OutputStream, route: (body: JSONObject, raw: ByteArray) -> JSONObject) {
+    fun answer(head: Head, input: InputStream, out: OutputStream, compress: Boolean = false, route: (body: JSONObject, raw: ByteArray) -> JSONObject) {
         bodyPermit(head) { large ->
             val body = body(head, input)
             val request = try {
@@ -86,7 +89,8 @@ object Http {
                 return@bodyPermit json(out, 400, "{\"error\":\"Invalid JSON\"}")
             }
             val (status, result) = outcome { route(request, if (large) body else ByteArray(0)) }
-            json(out, status, result.toString())
+            // Loopback serves the WebView and USB forwarding, where compression only adds CPU work.
+            json(out, status, result.toString(), if (compress) head.headers["accept-encoding"] ?: "" else null)
         }
     }
 
@@ -112,7 +116,9 @@ object Http {
             if (total > 16384) throw Failure(400, "Headers too large")
             val colon = l.indexOf(':')
             if (colon < 0) throw Failure(400, "Invalid header")
-            headers[l.substring(0, colon).lowercase()] = l.substring(colon + 1).trim { it <= ' ' }
+            val name = l.substring(0, colon).lowercase()
+            val value = l.substring(colon + 1).trim { it <= ' ' }
+            headers[name] = if (name == "accept-encoding" && headers.containsKey(name)) headers[name] + "," + value else value
         }
         return Head(req[0], req[1], headers)
     }
@@ -135,24 +141,45 @@ object Http {
         return body
     }
 
-    fun json(out: OutputStream, status: Int, body: String) = respond(out, status, "application/json", body.toByteArray(Charsets.UTF_8))
+    fun json(out: OutputStream, status: Int, body: String, acceptEncoding: String? = null) =
+        respond(out, status, "application/json", body.toByteArray(Charsets.UTF_8), acceptEncoding)
 
     /** A null type means no content: 204 without Content-Type or Content-Length. */
-    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray) {
+    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray, acceptEncoding: String? = null) {
+        val vary = type == "application/json" && acceptEncoding != null
+        var gzipped: ByteArrayOutputStream? = null
+        if (vary && status == 200 && body.size >= 64 * 1024) {
+            val codings = acceptEncoding!!.split(',').map {
+                val parts = it.trim().split(';')
+                val quality = if (parts.size == 1) 1.0 else if (parts.size == 2 && parts[1].trim().matches(ENCODING_QUALITY)) {
+                    parts[1].trim().substringAfter('=').toDouble()
+                } else 0.0
+                parts[0].trim().lowercase() to quality
+            }
+            val quality = codings.firstOrNull { it.first == "gzip" }?.second ?: codings.firstOrNull { it.first == "*" }?.second ?: 0.0
+            if (quality > 0.0) {
+                val buffer = ByteArrayOutputStream()
+                object : GZIPOutputStream(buffer) {
+                    init { def.setLevel(Deflater.BEST_SPEED) }
+                }.use { it.write(body) }
+                if (buffer.size() < body.size) gzipped = buffer
+            }
+        }
         val reason = when (status) {
             200 -> "OK"
             204 -> "No Content"
             else -> "Error"
         }
-        val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + body.size + "\r\n"
+        val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + (gzipped?.size() ?: body.size) + "\r\n"
         val headers = "HTTP/1.1 " + status + " " + reason + "\r\n" +
             content +
+            (if (gzipped != null) "Content-Encoding: gzip\r\n" else "") + (if (vary) "Vary: Accept-Encoding\r\n" else "") +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n" +
             "Connection: close\r\n\r\n"
         out.write(headers.toByteArray(Charsets.US_ASCII))
-        out.write(body)
+        if (gzipped != null) gzipped.writeTo(out) else out.write(body)
         out.flush()
     }
 
