@@ -447,7 +447,6 @@ function noteCard(note) {
       node,
       open: node.querySelector('.note-open'),
       time: node.querySelector('time'),
-      text: [note.title, note.body, note.watch_title].join('\n').toLocaleLowerCase(),
     };
     noteCards.set(note.id, card);
   } else {
@@ -476,20 +475,65 @@ function placeCards(list, nodes) {
   }
 }
 
+// Search text per note object; a poll brings new objects, so a changed note is lowercased again.
+const noteTexts = new WeakMap();
+
+function noteText(note) {
+  let text = noteTexts.get(note);
+  if (text === undefined) {
+    text = [note.title, note.body, note.watch_title].join('\n').toLocaleLowerCase();
+    noteTexts.set(note, text);
+  }
+  return text;
+}
+
+// Thousands of cards take one long task to build, so a render places the first screenfuls and
+// appends the rest in chunks, one task each. Until then the list's padding holds their height, at the
+// 96px style.css estimates for an off-screen .note. Set on the list itself: a custom property would be
+// inherited, and changing it would restyle every card.
+const FIRST_CARDS = 40;
+const CARD_CHUNK = 500;
+const CARD_HEIGHT = 96;
+const cardBuild = { lists: [], timer: 0, query: '' };
+
+function buildMoreCards() {
+  for (const [list, shown] of cardBuild.lists) {
+    // renderNotes left the list holding exactly the first cards of shown, and only this appends to it.
+    const placed = list.childNodes.length;
+    if (placed === shown.length) continue;
+    list.append(...shown.slice(placed, placed + CARD_CHUNK).map((note) => noteCard(note).node));
+    list.style.paddingBottom = shown.length > list.childNodes.length ? (shown.length - list.childNodes.length) * CARD_HEIGHT + 'px' : '';
+    cardBuild.timer = setTimeout(buildMoreCards);
+    return;
+  }
+  cardBuild.timer = 0;
+}
+
 function renderNotes() {
   const query = $('search').value.trim().toLocaleLowerCase();
-  const cards = new Map(state.notes.map((note) => [note, noteCard(note)]));
   const ids = new Set(state.notes.map((note) => note.id));
   for (const id of noteCards.keys()) if (!ids.has(id)) noteCards.delete(id);
-  const matches = (note) => !query || cards.get(note).text.includes(query);
+  const matches = (note) => !query || noteText(note).includes(query);
   const active = state.notes.filter((note) => !note.done);
   const done = state.notes.filter((note) => note.done);
   const activeShown = active.filter(matches);
   const doneShown = done.filter(matches);
   const keep = focusKey();
 
-  placeCards($('notes'), activeShown.map((note) => cards.get(note).node));
-  placeCards($('done-notes'), doneShown.map((note) => cards.get(note).node));
+  clearTimeout(cardBuild.timer);
+  // A poll or the minute tick keeps every card a list already shows, so the scroll position holds,
+  // and the focused card, which a note added above it would otherwise push out. A new search starts
+  // over from the first cards.
+  const newQuery = query !== cardBuild.query;
+  cardBuild.query = query;
+  cardBuild.lists = [[$('notes'), activeShown], [$('done-notes'), doneShown]];
+  for (const [list, shown] of cardBuild.lists) {
+    const focused = keep ? shown.findIndex((note) => note.id === keep.id) + 1 : 0;
+    const count = Math.max(FIRST_CARDS, newQuery ? 0 : list.childNodes.length, focused);
+    placeCards(list, shown.slice(0, count).map((note) => noteCard(note).node));
+    list.style.paddingBottom = shown.length > list.childNodes.length ? (shown.length - list.childNodes.length) * CARD_HEIGHT + 'px' : '';
+  }
+  cardBuild.timer = setTimeout(buildMoreCards);
   $('notes').setAttribute('aria-busy', 'false');
 
   const none = state.notes.length === 0;
