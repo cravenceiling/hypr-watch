@@ -211,13 +211,18 @@ signed with a new key cannot update the installed app, and uninstalling the app
 deletes its notes and the watch pairing key. On a first build, or when you
 accept that, run `bash scripts/build-android.sh --new-key` to create one. If
 the key from before the rename is still in `redmi-notes/` there, the build says
-so; move it to `hypr-watch/` yourself. This is a local development APK; its
-debuggable flag allows the USB helper to read the app-generated API token
-without root.
+so; move it to `hypr-watch/` yourself. This is a local development APK, but not
+a debuggable one: Android runs debuggable apps without their ahead-of-time
+compiled code. The USB helper reads the app-generated API token, and marks the
+watch released when the app does not answer, through `adb shell content`
+(AdbProvider), which answers only the adb shell user and root. It tries
+`run-as` first, for installs from before this change, which were debuggable.
 
 Watch access requires a privately provisioned authentication key in the app's
 private `files/watch.json`, with an `auth_key` field containing 32 hexadecimal
-characters. No key-extraction or first-time provisioning helper is included.
+characters. Set it with `adb shell content call --uri
+content://local.hyprwatch.adb --method watch-key --arg <key>`, which checks the
+key and writes the file; the README shows how to pass the key on stdin. No key-extraction or first-time provisioning helper is included.
 Building the APK alone does not configure access to your watch.
 An APK reinstall with preserved app data retains the key. Uninstalling the app
 or clearing its data deletes notes, health data and the watch key; make a

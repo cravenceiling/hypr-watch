@@ -43,8 +43,13 @@ export function createPhone(overrides:Partial<PhoneDependencies>={}) {
     try {
       deps.adb(['shell','am','force-stop',APP]);
       const prefs='shared_prefs/watch-link.xml';
-      deps.adb(['shell',`run-as ${APP} sh -c 'mkdir -p shared_prefs && cat > ${prefs}.new && rm -f ${prefs}.bak && mv ${prefs}.new ${prefs}'`],RELEASED_PREFS);
-      if(deps.adb(['exec-out','run-as',APP,'cat',prefs])!==RELEASED_PREFS.trim()) throw new Error('The release did not stick.');
+      try {
+        deps.adb(['shell',`run-as ${APP} sh -c 'mkdir -p shared_prefs && cat > ${prefs}.new && rm -f ${prefs}.bak && mv ${prefs}.new ${prefs}'`],RELEASED_PREFS);
+        if(deps.adb(['exec-out','run-as',APP,'cat',prefs])!==RELEASED_PREFS.trim()) throw new Error('The release did not stick.');
+      } catch {
+        // Builds that are not debuggable refuse run-as; AdbProvider writes the same prefs.
+        if(!deps.adb(['exec-out','content','call','--uri',`content://${APP}.adb`,'--method','release']).includes('released=true')) throw new Error('The release did not stick.');
+      }
     } catch {throw new Error(`Hypr Watch did not release the watch (${reason}) and could not be stopped and marked released over ADB, so Mi Fitness stays paused. Reconnect the phone by USB, then ${then}.`);}
     return 'adb';
   }

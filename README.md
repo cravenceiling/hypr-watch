@@ -60,17 +60,38 @@ bash scripts/build-android.sh --new-key
 adb install -r build/android/hypr-watch.apk
 
 # Give the app your watch key. It stays in the app's private storage.
-echo '{"auth_key": "<your 32 hex digits>"}' |
-  adb shell "run-as local.hyprwatch sh -c 'mkdir -p files && cat > files/watch.json'"
+# The key goes through stdin, so it stays out of the computer's process list.
+echo '<your 32 hex digits>' |
+  adb shell 'content call --uri content://local.hyprwatch.adb --method watch-key --arg "$(cat)"'
 ```
+
+The phone answers `Result: Bundle[{saved=true}]`, or an error if the key is not
+32 hex digits.
 
 Pair the watch in Android's Bluetooth settings, then open Hypr Watch.
 Keep the signing key in `~/.local/state/hypr-watch/`. An APK signed with a
 different key cannot update the app, and reinstalling wipes your data.
 
-The build is debuggable so the PC helper can read the app's API token over
-USB. That also means anyone with USB debugging access to your unlocked phone
-can read the app's data, watch key included.
+The PC helper reads the app's API token over USB with `adb shell content`.
+The app answers only the adb shell user (and root), for three things: reading
+the token, setting the watch key, and marking the watch released. Anyone with
+USB debugging access to your unlocked phone can do those three, and with the
+token, use the app's API. On Xiaomi phones, HyperOS has a second USB debugging
+switch in Developer options; if `hypr-watch usb` says the phone did not hand
+over the token, turn it on.
+
+Earlier builds were debuggable, and the helper used `run-as` instead. It still
+tries that first, so hypr-watch 0.1.2 and later work with both. Version 0.1.1
+and earlier cannot read the token from a new build, and save the error text
+in its place. Coming from an earlier build, run `npx hypr-watch setup` before
+installing the new one, so your agents move to the current version first. If
+the new build is already installed, run `npx hypr-watch setup`, then
+`npx hypr-watch usb` once to save the right token.
+
+Android runs a debuggable app without its ahead-of-time compiled code, which
+made long note lists, imports and the first sync 2 to 6 times slower.
+Installing a new build over an earlier one with the same signing key keeps your
+data.
 
 ## Connect an agent
 
