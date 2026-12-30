@@ -4133,7 +4133,20 @@ $('faces-refresh').addEventListener('click', async () => {
 const faceCatalog = { items: [], page: 0, more: true, loading: false, error: '', selected: null, detailSeq: 0, starting: false, shownJob: null, installError: '' };
 const faceBitmaps = new Map();
 const facePreviewLoads = new WeakMap();
-let faceImageQueue = Promise.resolve();
+const faceImageWaiting = [];
+let faceImageLoads = 0;
+
+// Two at a time: the phone fetches two previews at once and makes a third wait or retry.
+function runFaceImages() {
+  while (faceImageLoads < 2 && faceImageWaiting.length) {
+    faceImageLoads++;
+    // Start on a microtask, like the old promise chain, so a view change in the same turn is seen.
+    Promise.resolve().then(faceImageWaiting.shift()).finally(() => {
+      faceImageLoads--;
+      runFaceImages();
+    });
+  }
+}
 
 function facePreview(id, index, name) {
   const preview = element('div', 'face-preview');
@@ -4157,7 +4170,7 @@ function queueFacePreview(preview, id, index) {
   load.pending = true;
   let retry = false;
   const key = `${id}/${index}`;
-  faceImageQueue = faceImageQueue.catch(() => {}).then(async () => {
+  faceImageWaiting.push(() => (async () => {
     if (!canvas.isConnected || view.current !== 'settings' || !$('sec-faces').open) return;
     let bitmap = faceBitmaps.get(key);
     if (!faceBitmaps.has(key)) {
@@ -4176,14 +4189,15 @@ function queueFacePreview(preview, id, index) {
     canvas.getContext('2d').drawImage(bitmap, 0, 0, 320, 385);
     placeholder.hidden = true;
     canvas.hidden = false;
-  }).catch(() => {}).finally(() => {
+  })().catch(() => {}).finally(() => {
     if (retry) {
       setTimeout(() => {
         load.pending = false;
         queueFacePreview(preview, id, index);
       }, 1000 * 2 ** (load.attempts - 1));
     } else load.pending = false;
-  });
+  }));
+  runFaceImages();
 }
 
 async function loadFaceCatalog() {

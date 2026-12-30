@@ -406,8 +406,11 @@ hours, previews for seven days under Android's cache directory. Offline reads
 may use metadata up to seven days old. Downloads always refresh signed URLs,
 check the exact size and MD5, and parse the v2 header and matching face ID
 before the existing upload flow starts. Binaries stay in memory until the upload ends.
-Preview URLs come from the requested catalog entry and only the known Xiaomi
-preview CDN is accepted; redirects and caller-supplied URLs are refused.
+Preview URLs come from the face's entry on one of the last two catalog pages
+while that page is fresh for the same firmware, otherwise from its detail. Only
+the known Xiaomi preview CDN is accepted; redirects and caller-supplied URLs are
+refused. The phone makes at most three catalog requests at once, previews at
+most two of them, so a list, detail or install never waits behind previews.
 The page contacts Xiaomi only while Watch faces is open. Missing catalog
 IDs are cached for 24 hours and missing previews for the page session.
 An installed ID can use that same preview route; an unmatched ID shows its
