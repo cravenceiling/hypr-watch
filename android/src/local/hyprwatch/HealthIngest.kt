@@ -127,12 +127,17 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
 
         fun ingested(): Map<String, IngestMark>
 
+        fun pendingCount(parserVersion: Int): Int
+
         fun raw(idHex: String, crc: Long): ByteArray?
 
         /** In one transaction: replace the rows from [idHex] with [rows] and record [mark] with [outcome]. */
         fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long)
 
         fun forgetIngested()
+
+        /** Builds one chunk of the read totals a schema upgrade left to build; false once none are left. */
+        fun buildPendingMinuteHours(): Boolean = false
     }
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "health-ingest").apply { isDaemon = true } }
@@ -179,7 +184,32 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
         passed(runNow())
     }
 
+    /**
+     * Builds the totals a schema upgrade left to build, one chunk per task, so passes and syncs queued
+     * meanwhile run between chunks and a file save waits for one chunk at most. A process death resumes
+     * at the next start, a failed chunk at the next pass.
+     */
+    fun buildTotals() {
+        submit {
+            val more = try {
+                !stopped && store.buildPendingMinuteHours()
+            } catch (e: Exception) {
+                totalsFailed = true
+                throw e
+            }
+            if (more) buildTotals()
+        }
+    }
+
+    // Set when a chunk of the totals build fails, which ends its chain of tasks; read and reset by the next pass.
+    @Volatile
+    private var totalsFailed = false
+
     private fun passed(ingested: Int) {
+        if (totalsFailed) {
+            totalsFailed = false
+            buildTotals()
+        }
         if (unreported.addAndGet(ingested) > 0 && !queued.get()) {
             unreported.set(0)
             onIngested?.invoke()
@@ -248,7 +278,7 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
 
     /** For GET /api/status: files waiting for ingest and the last ingest failure. */
     fun status(): JSONObject =
-        JSONObject().put("pending", pending(store.versions(), store.ingested(), PARSER_VERSION).size)
+        JSONObject().put("pending", store.pendingCount(PARSER_VERSION))
             .put("running", running)
             .put("last_error", lastError ?: JSONObject.NULL).put("last_error_at", lastErrorAt ?: JSONObject.NULL)
 

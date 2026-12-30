@@ -47,11 +47,15 @@ const sessionSchema = z.object({
   light_minutes:z.number().nullable().optional(), rem_minutes:z.number().nullable().optional(), awake_minutes:z.number().nullable().optional(),
 });
 const workoutSchema = z.object({sport:z.string(), start:z.number(), end:z.number(), active_seconds:z.number().nullable().optional()});
+const sessionsSchema = z.array(sessionSchema);
+const workoutsSchema = z.array(workoutSchema);
+const daysSchema = z.array(z.record(z.string(),z.unknown()));
+const dayValueSchema = z.number().nullable();
 type Night = {date:number; bed:number; wake:number; minutes:number; stages:(number|null)[]};
 type Day = {date:number; values:Record<string,number|null>};
 function nights(raw: unknown): {nights:Night[]; unfinished:number; extra:number} {
   const byDate = new Map<number,Night>(); let unfinished=0, extra=0;
-  for (const s of z.array(sessionSchema).parse(raw)) {
+  for (const s of sessionsSchema.parse(raw)) {
     if (s.nap) continue;
     if (!s.finished) { unfinished++; continue; }
     const bed = new Date((s.bed_time+s.tz_offset)*1000), wake = new Date((s.wakeup_time+s.tz_offset)*1000);
@@ -63,8 +67,8 @@ function nights(raw: unknown): {nights:Night[]; unfinished:number; extra:number}
   return {nights:[...byDate.values()].sort((a,b)=>a.date-b.date),unfinished,extra};
 }
 function days(raw: unknown): Day[] {
-  return z.array(z.record(z.string(),z.unknown())).parse(raw).map(d => ({
-    date:date('date',d.date), values:Object.fromEntries(Object.keys(trendUnits).map(key => [key,z.number().nullable().parse(d[key] ?? null)])),
+  return daysSchema.parse(raw).map(d => ({
+    date:date('date',d.date), values:Object.fromEntries(Object.keys(trendUnits).map(key => [key,dayValueSchema.parse(d[key] ?? null)])),
   }));
 }
 function periodStats(daily: Day[], ns: Night[], workouts: z.infer<typeof workoutSchema>[]) {
@@ -106,7 +110,7 @@ export function createInsights(call:ApiCall, today:()=>string) {
         const query=`from=${iso(first)}&to=${iso(last)}`;
         const ns=nights((await call('health/sleep?'+query)).sessions);
         const daily=days((await call('health/days?'+query)).days);
-        const workouts=z.array(workoutSchema).parse((await call('health/workouts?'+query)).workouts);
+        const workouts=workoutsSchema.parse((await call('health/workouts?'+query)).workouts);
         return {stats:periodStats(daily,ns.nights,workouts),unfinished:ns.unfinished};
       };
       const c=await stats(start,end), p=await stats(beforeStart,beforeEnd), current=c.stats, previous=p.stats;
