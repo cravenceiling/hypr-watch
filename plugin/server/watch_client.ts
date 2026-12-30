@@ -11,6 +11,7 @@ export type ApiCall=(path:string,method?:string,data?:unknown,timeout?:number)=>
 export { stateDir, connection } from './state.ts';
 
 export const APP='local.hyprwatch';
+let forwardedSerial:string|null=null;
 export function adb(args:string[],input?:string):string {
   try { return execFileSync('adb',args,{input:input??'',stdio:['pipe','pipe','pipe'],encoding:'utf8',timeout:12000}).trim(); }
   catch { throw new Error('Connect the phone by USB with debugging authorized, then retry.'); }
@@ -18,19 +19,35 @@ export function adb(args:string[],input?:string):string {
 export function usbAvailable():boolean {try {return adb(['get-state'])==='device';} catch {return false;}}
 export function connectUsb():string {
   adb(['forward','tcp:8766','tcp:8766']);
+  forwardedSerial=process.env.ANDROID_SERIAL??'';
   const token=adb(['exec-out','run-as',APP,'cat','files/api-token']);
   if (token.length<32) throw new Error('Open Hypr Watch on the phone first.');
   atomicWrite(join(stateDir(),'connection.json'),{url:'http://127.0.0.1:8766',token});return token;
 }
 export const usbCall:ApiCall=async(path,method='GET',data,timeout=40)=>{
   const cfg=connection();
-  try { execFileSync('adb',['forward','tcp:8766','tcp:8766'],{stdio:'pipe',timeout:5000}); } catch {}
-  let response:Response;
-  try { response=await fetch(cfg.url+'/api/'+path,{method,body:data==null?undefined:JSON.stringify(data),headers:{Authorization:'Bearer '+cfg.token,'Content-Type':'application/json'},signal:AbortSignal.timeout(timeout*1000),redirect:'error'}); }
-  catch { throw new Error('Phone API unavailable. Open Hypr Watch and run hypr-watch usb again.'); }
-  const payload=z.record(z.string(),z.unknown()).parse(await response.json());
-  if (!response.ok) throw new Error(typeof payload.error==='string'?payload.error:`HTTP ${response.status}`);
-  return payload;
+  for(let attempt=0;;attempt++) {
+    const serial=process.env.ANDROID_SERIAL??'';
+    let retry=attempt===0;
+    if(forwardedSerial!==serial) {
+      try { execFileSync('adb',['forward','tcp:8766','tcp:8766'],{stdio:'pipe',timeout:5000});forwardedSerial=serial; }
+      catch {forwardedSerial=null;retry=false;}
+    }
+    let response:Response;
+    try { response=await fetch(cfg.url+'/api/'+path,{method,body:data==null?undefined:JSON.stringify(data),headers:{Authorization:'Bearer '+cfg.token,'Content-Type':'application/json'},signal:AbortSignal.timeout(timeout*1000),redirect:'error'}); }
+    catch(error) {
+      const code=error instanceof Error && error.cause && typeof error.cause==='object' && 'code' in error.cause?error.cause.code:undefined;
+      if(code==='ECONNREFUSED' || code==='ECONNRESET' || code==='UND_ERR_SOCKET') forwardedSerial=null;
+      // A lost reply may have applied a write; only a refused connection is safe to retry.
+      if(code==='ECONNREFUSED' && retry) continue;
+      throw new Error('Phone API unavailable. Open Hypr Watch and run hypr-watch usb again.');
+    }
+    const payload=z.record(z.string(),z.unknown()).parse(await response.json());
+    // Another process may have pointed the port at its own phone. The phone answers 401 before any route runs, so retrying is safe.
+    if(response.status===401 && retry) {forwardedSerial=null;continue;}
+    if (!response.ok) throw new Error(typeof payload.error==='string'?payload.error:`HTTP ${response.status}`);
+    return payload;
+  }
 };
 export type TransportDependencies={pairing:()=>Pairing|null;save:(pairing:Pairing)=>void;discover:()=>Promise<Candidate[]>;lan:typeof lanRequest;usb:ApiCall;usbAvailable:()=>boolean;mode:()=>string};
 export function createCall(overrides:Partial<TransportDependencies>={}):ApiCall {
