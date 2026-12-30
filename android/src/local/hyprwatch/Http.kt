@@ -1,5 +1,6 @@
 package local.hyprwatch
 
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -141,11 +142,26 @@ object Http {
         return body
     }
 
+    /** GET /api/notes: 304 when [list] finds the If-None-Match tag current, else 200 with the notes and tag, or the error from [outcome]. */
+    fun notes(head: Head, input: InputStream, out: OutputStream, list: (ifNoneMatch: String?) -> Pair<String, JSONArray?>) {
+        body(head, input)
+        var etag: String? = null
+        var unchanged = false
+        val (code, result) = outcome {
+            val (tag, notes) = list(head.headers["if-none-match"])
+            etag = tag
+            unchanged = notes == null
+            JSONObject().put("notes", notes)
+        }
+        if (code == 200 && unchanged) respond(out, 304, null, ByteArray(0), etag = etag)
+        else respond(out, code, "application/json", result.toString().toByteArray(Charsets.UTF_8), etag = etag)
+    }
+
     fun json(out: OutputStream, status: Int, body: String, acceptEncoding: String? = null) =
         respond(out, status, "application/json", body.toByteArray(Charsets.UTF_8), acceptEncoding)
 
-    /** A null type means no content: 204 without Content-Type or Content-Length. */
-    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray, acceptEncoding: String? = null) {
+    /** A null type means no content: 204 or 304 without Content-Type or Content-Length. */
+    fun respond(out: OutputStream, status: Int, type: String?, body: ByteArray, acceptEncoding: String? = null, etag: String? = null) {
         val vary = type == "application/json" && acceptEncoding != null
         var gzipped: ByteArrayOutputStream? = null
         if (vary && status == 200 && body.size >= 64 * 1024) {
@@ -168,11 +184,13 @@ object Http {
         val reason = when (status) {
             200 -> "OK"
             204 -> "No Content"
+            304 -> "Not Modified"
             else -> "Error"
         }
         val content = if (type == null) "" else "Content-Type: " + type + "; charset=utf-8\r\nContent-Length: " + (gzipped?.size() ?: body.size) + "\r\n"
         val headers = "HTTP/1.1 " + status + " " + reason + "\r\n" +
             content +
+            (if (etag == null) "" else "ETag: $etag\r\n") +
             (if (gzipped != null) "Content-Encoding: gzip\r\n" else "") + (if (vary) "Vary: Accept-Encoding\r\n" else "") +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
