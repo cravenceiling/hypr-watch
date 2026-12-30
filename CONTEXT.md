@@ -232,7 +232,8 @@ verifies the result with a fresh list before binding an id. An interrupted
 write or initial capability probe is reconciled before any further writes. A
 full note cannot be deleted while either intent refers to it, and deletion
 checks run under the same store lock used by sync. Automatic cycles make one
-mutation to limit long Bluetooth stalls. A requested full sync repeats these
+mutation to limit long Bluetooth stalls. A cycle reads only notes linked to or
+wanted on the watch, and commits nothing when neither side changed. A requested full sync repeats these
 verified cycles until the batch is checked, including the second read for
 removals. Reads confirming a missing write, probe or reminder wait at least
 15 seconds before another cycle can count a missing read. Id, title, source, no-alert mode and write timestamp identify

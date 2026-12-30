@@ -57,10 +57,19 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root
 "$jdk/bin/java" -cp "$root/build/tests/http:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.HttpTest
 kotlinc -jvm-target 17 -Werror -d "$root/build/tests/backup" "$src/Backup.kt" "$root/tests/BackupTest.kt"
 "$jdk/bin/java" -cp "$root/build/tests/backup:$kotlin_stdlib" local.hyprwatch.BackupTest
+# Compile the production NotesStore with Android database stubs backed by real SQLite.
+mkdir -p "$root/build/tests/notes"
+kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar:$sqlite_jar" -d "$root/build/tests/notes" \
+ "$src/NotesStore.kt" "$src/Http.kt" "$root/tests/NotesStoreTest.kt" \
+ "$root"/tests/notes/android/content/*.kt "$root"/tests/notes/android/database/*.kt \
+ "$root"/tests/notes/android/database/sqlite/*.kt "$root"/tests/notes/local/hyprwatch/*.kt
+"$jdk/bin/java" -cp "$root/build/tests/notes:$root/build/tests/json.jar:$sqlite_jar:$kotlin_stdlib" local.hyprwatch.NotesStoreTest
 # Host stubs replace NotesStore and WatchConnection; NotesSync and SyncGuards are the real sources.
 kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root/build/host-tests" "$root"/tests/host/local/hyprwatch/*.kt "$src/NotesSync.kt" "$src/SyncGuards.kt" "$src/WatchSync.kt"
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.SyncTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesBatchTest
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesConnectTest
+"$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.NotesListTest
 "$jdk/bin/java" -cp "$root/build/host-tests:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.WatchSyncTest
 # Agents on Wi-Fi: pairing against the PC's vectors, agent tokens, and the LAN listener's routes and refusals.
 rm -rf "$root/build/tests/agents"
@@ -69,4 +78,4 @@ kotlinc -jvm-target 17 -Werror -classpath "$root/build/tests/json.jar" -d "$root
 "$jdk/bin/java" -cp "$root/build/tests/agents:$root/build/tests/json.jar:$kotlin_stdlib" local.hyprwatch.AgentsTest "$root/tests/agent-pairing-vectors.json"
 
 (cd "$root/plugin" && node --test test/*.test.ts)
-node --test "$root/tests/ui-sync.test.cjs"
+node --test "$root"/tests/ui-*.test.cjs
