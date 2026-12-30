@@ -13,7 +13,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.util.Base64
@@ -77,8 +79,11 @@ class NotesService : Service() {
     // Receivers run on the main thread; the settings read and the capture lock stay off it.
     private val unlock = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (i.action == Intent.ACTION_USER_PRESENT && ::watch.isInitialized) {
-                background.execute {
+            if (!::watch.isInitialized) return
+            when (i.action) {
+                Intent.ACTION_SCREEN_ON -> sync.screen(true)
+                Intent.ACTION_SCREEN_OFF -> sync.screen(false)
+                Intent.ACTION_USER_PRESENT -> background.execute {
                     try {
                         healthFeature.syncIfDue(health.unlockSyncMinutes() * 60_000L)
                     } catch (ignored: Exception) {
@@ -143,6 +148,7 @@ class NotesService : Service() {
             export = HealthConnectExport(health.exportSource, HealthConnectWriter(this))
             ingest.onIngested = { export.request() }
             ingest.request()
+            ingest.buildTotals()
             // Resumes days an interrupted export left; does nothing while the export is off.
             export.request()
             phone = AndroidPhone(this)
@@ -154,7 +160,20 @@ class NotesService : Service() {
             features = Features(list, health, phone) { Log.i("HyprWatch", it) }
             val now = { System.currentTimeMillis() }
             reconnect = WatchReconnect(LinkStore(this), now, WatchReconnect.wakingSchedule(phone, reconnects, now, ::holdAwake), ::reconnectAttempt) { Log.i("HyprWatch", it) }
-            watch = WatchConnection(this, features, reconnect)
+            watch = WatchConnection(this, features, reconnect) {
+                try {
+                    health.open()
+                } catch (e: Exception) {
+                    // As when a failed open stopped startUp: the next start of the app tries the upgrade again.
+                    Log.e("HyprWatch", "Health database did not open", e)
+                    Handler(Looper.getMainLooper()).post {
+                        if (instance === this) {
+                            stopping = true
+                            stopSelf()
+                        }
+                    }
+                }
+            }
             connects = Connects(reconnect) { n -> watch.connect(n, reconnect::wanted) }
             sync = NotesSync(notes, watch)
             watchSync = WatchSync(
@@ -197,9 +216,13 @@ class NotesService : Service() {
             )
             accept.isDaemon = true
             accept.start()
-            val filter = IntentFilter(Intent.ACTION_USER_PRESENT)
+            val filter = IntentFilter(Intent.ACTION_USER_PRESENT).apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(unlock, filter, RECEIVER_NOT_EXPORTED) else registerReceiver(unlock, filter)
             unlockRegistered = true
+            sync.screen((getSystemService(POWER_SERVICE) as PowerManager).isInteractive)
             val bt = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
@@ -345,9 +368,7 @@ class NotesService : Service() {
         try {
             socket.use { s ->
                 s.soTimeout = 40000
-                val input = s.getInputStream()
-                val out = s.getOutputStream()
-                Http.serve(input, out) { head -> handle(head, input, out) }
+                Http.serve(s) { head, input, out -> handle(head, input, out) }
             }
         } catch (ignored: Exception) {
         }
@@ -396,6 +417,10 @@ class NotesService : Service() {
             if (code == 200) Http.respond(out, 200, "image/png", bytes!!) else Http.json(out, code, error.toString())
             return
         }
+        if (method == "GET" && path == "/api/notes") {
+            Http.notes(head, input, out, notes::list)
+            return
+        }
         Http.answer(head, input, out) { request, raw -> route(method, path, request, raw) }
     }
 
@@ -406,13 +431,16 @@ class NotesService : Service() {
             val status = JSONObject().put("watch", reconnect.status(watch.status())).put("sync", watchSync.status()).put("notes_sync", sync.status())
             features.status(status)
             return status
-                .put("notes_count", notes.list().length())
+                .put("notes_count", notes.count())
                 .put("watch_title_limit", 20)
                 .put("silent_notes_supported", silent)
                 .put("silent_notes_status", if ("true" == notes.meta("silent_notes_supported")) "Verified on Redmi Watch 5 Active 2.2.105" else "Not verified on this watch")
                 .put("connection", "USB forwarding; Android holds the notes database")
         }
-        if (method == "GET" && path == "/api/notes") return JSONObject().put("notes", notes.list())
+        if (method == "GET" && path == "/api/notes") {
+            sync.fresh()
+            return JSONObject().put("notes", notes.list())
+        }
         if (method == "POST" && path == "/api/notes") {
             val n = notes.save(null, input)
             sync.request()
@@ -421,6 +449,8 @@ class NotesService : Service() {
         if (path.startsWith("/api/notes/")) {
             val id = path.substring(11)
             if (!id.matches(Regex("[0-9a-f-]{36}"))) throw IllegalArgumentException("Invalid note id")
+            // Before the store lock, which the read's cycle takes: an edit or delete acts on the wrist's latest state.
+            sync.fresh()
             if (method == "GET") {
                 val n = notes.get(id) ?: throw IllegalArgumentException("Note not found")
                 return JSONObject().put("note", n)
@@ -463,7 +493,10 @@ class NotesService : Service() {
             if (method == "GET") return watchSync.status()
             if (method == "POST") return watchSync.request()
         }
-        if (method == "GET" && path == "/api/export") return JSONObject().put("version", 1).put("notes", notes.list())
+        if (method == "GET" && path == "/api/export") {
+            sync.fresh()
+            return JSONObject().put("version", 1).put("notes", notes.list())
+        }
         if (method == "POST" && path == "/api/health/import") return health.importBatch(raw)
         if (method == "DELETE" && path.substringBefore('?') == "/api/health/import") return health.deleteImport(Http.parseQuery(path.substringAfter('?', "")))
         lan.route(method, path, input)?.let { return it }

@@ -24,7 +24,11 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
 
     @Volatile private var watchAsked = false
 
-    @Volatile private var enabled = true
+    // The setting is read on first use, not in install(), which runs on the main thread while health.db
+    // may still be upgrading; [enabled] is the value PUT last.
+    private val savedEnabled by lazy { host.settings.get(SETTINGS)?.optBoolean("enabled", true) ?: true }
+
+    @Volatile private var enabled: Boolean? = null
 
     @Volatile private var lastPush: Long? = null
 
@@ -35,7 +39,6 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
 
     override fun install(host: FeatureHost) {
         this.host = host
-        enabled = host.settings.get(SETTINGS)?.optBoolean("enabled", true) ?: true
         host.on(TYPE, SUB_GET) {
             watchAsked = true
             push(force = true)
@@ -77,10 +80,12 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
 
     override fun status(): JSONObject =
         JSONObject()
-            .put("enabled", enabled)
+            .put("enabled", enabled())
             .put("access", access())
             .put("supported", if (watchAsked) "yes" else "unknown")
             .put("last_push", lastPush ?: JSONObject.NULL)
+
+    private fun enabled(): Boolean = enabled ?: savedEnabled
 
     private fun access(): String = if (host.phone.mediaAccess()) "granted" else "denied"
 
@@ -102,7 +107,7 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
      * more often than that; the push reads the state when it runs, so later callbacks still count.
      */
     private fun schedule() {
-        if (!host.connected || !enabled) return
+        if (!host.connected || !enabled()) return
         synchronized(lock) {
             if (pending != null) return
             pending = host.after(DEBOUNCE_MS) {
@@ -118,8 +123,9 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
      */
     private fun push(force: Boolean): Boolean {
         if (!host.connected) return false
-        val np = if (enabled) host.phone.nowPlaying() else null
-        val volume = if (enabled) host.phone.musicVolume() else null
+        val on = enabled()
+        val np = if (on) host.phone.nowPlaying() else null
+        val volume = if (on) host.phone.musicVolume() else null
         val now = clock()
         val shape = musicInfo(np?.copy(positionMs = 0), volume).contentHashCode()
         val last = pushed
@@ -142,7 +148,7 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
         watchAsked = true
         val mediaKey = Proto.message(Proto.message(cmd, FIELD_MUSIC), 2)
         val k = Proto.number(mediaKey, 1, -1)
-        if (!enabled) {
+        if (!enabled()) {
             host.log("Music is off; ignored media key $k")
             return
         }
@@ -174,7 +180,7 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
                 .put("volume", host.phone.musicVolume().coerceIn(0, 100))
         }
         return JSONObject()
-            .put("enabled", enabled)
+            .put("enabled", enabled())
             .put("access", access())
             .put("supported", if (watchAsked) "yes" else "unknown")
             .put("connected", host.connected)

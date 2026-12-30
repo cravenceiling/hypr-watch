@@ -10,6 +10,22 @@ import java.util.TreeMap
 data class ReportRow(val idHex: String, val crc: Long, val parserVersion: Int, val status: String, val reason: String?)
 
 /**
+ * Totals of the minute rows forEachMinute returns for one local [date] whose watch-clock hour starts
+ * at [start] (as a 60-minute series bucket starts), per metric; [stressBands] as in /health/days.
+ */
+class MinuteHour(
+    val date: String,
+    val start: Long,
+    val steps: HealthApi.Stat,
+    val activeCalories: HealthApi.Stat,
+    val distanceM: HealthApi.Stat,
+    val heartRate: HealthApi.Stat,
+    val spo2: HealthApi.Stat,
+    val stress: HealthApi.Stat,
+    val stressBands: List<Int>,
+)
+
+/**
  * GET /api/health/{days,series,sleep,samples,workouts,parse-report}. Bad input throws
  * IllegalArgumentException, which NotesService answers with 400.
  */
@@ -28,6 +44,9 @@ class HealthApi(private val source: Source) {
         fun workouts(from: String, to: String, limit: Int): List<WorkoutRow>
 
         fun parseReport(): List<ReportRow>
+
+        /** The totals of forEachMinute's rows per day and hour; null when not kept, so the reads sum the minutes. */
+        fun minuteHours(from: String, to: String): List<MinuteHour>? = null
     }
 
     /** [target] is the request path with its query string; null when it is not a health query. */
@@ -57,7 +76,9 @@ class HealthApi(private val source: Source) {
     private fun days(q: Map<String, String>): JSONObject {
         val (from, to) = range(q)
         val minutes = TreeMap<String, DayAccumulator>()
-        source.forEachMinute(from, to) { m -> minutes.getOrPut(m.date) { DayAccumulator() }.add(m) }
+        val hours = source.minuteHours(from, to)
+        if (hours == null) source.forEachMinute(from, to) { m -> minutes.getOrPut(m.date) { DayAccumulator() }.add(m) }
+        else for (h in hours) minutes.getOrPut(h.date) { DayAccumulator() }.add(h)
         val sleep = source.sleepSessions(from, to, MAX_SLEEP_SESSIONS + 1, includeSignals = false)
         if (sleep.size > MAX_SLEEP_SESSIONS) throw IllegalArgumentException(tooMany("sleep sessions", MAX_SLEEP_SESSIONS))
         val days = JSONArray()
@@ -82,7 +103,8 @@ class HealthApi(private val source: Source) {
             )
         }
         val s = Series(metric, bucket)
-        source.forEachMinute(from, to, s::add)
+        val hours = if (bucket == 60) source.minuteHours(from, to) else null
+        if (hours == null) source.forEachMinute(from, to, s::add) else hours.forEach(s::add)
         return JSONObject().put("metric", metric).put("bucket", bucket).put("points", s.points())
     }
 
@@ -215,45 +237,61 @@ class HealthApi(private val source: Source) {
 
     /** Sums and extremes over one local day of minute samples; every field stays null until a sample has it. */
     class DayAccumulator {
-        private var steps: Long? = null
-        private var activeCalories: Long? = null
-        private var distance: Long? = null
+        private val steps = Stat()
+        private val activeCalories = Stat()
+        private val distance = Stat()
         private val hr = Stat()
         private val spo2 = Stat()
         private val stress = Stat()
         private val stressBands = IntArray(4)
 
         fun add(m: MinuteRow) {
-            m.steps?.let { steps = (steps ?: 0) + it }
-            m.activeCalories?.let { activeCalories = (activeCalories ?: 0) + it }
-            m.distanceM?.let { distance = (distance ?: 0) + it }
+            steps.add(m.steps)
+            activeCalories.add(m.activeCalories)
+            distance.add(m.distanceM)
             hr.add(m.heartRate)
             spo2.add(m.spo2)
             stress.add(m.stress)
             m.stress?.takeIf { it in 0..100 }?.let { stressBands[when { it <= 25 -> 0; it <= 50 -> 1; it <= 80 -> 2; else -> 3 }]++ }
         }
 
-        fun toJson(date: String): JSONObject = dayJson(date).putOrNull("steps", steps).putOrNull("active_calories", activeCalories).putOrNull("distance_m", distance)
+        fun add(h: MinuteHour) {
+            steps.add(h.steps)
+            activeCalories.add(h.activeCalories)
+            distance.add(h.distanceM)
+            hr.add(h.heartRate)
+            spo2.add(h.spo2)
+            stress.add(h.stress)
+            for (i in 0..3) stressBands[i] += h.stressBands[i]
+        }
+
+        fun toJson(date: String): JSONObject = dayJson(date).putOrNull("steps", steps.sum()).putOrNull("active_calories", activeCalories.sum())
+            .putOrNull("distance_m", distance.sum())
             .putOrNull("avg_hr", hr.avg()).putOrNull("min_hr", hr.min).putOrNull("max_hr", hr.max)
             .putOrNull("avg_spo2", spo2.avg()).putOrNull("min_spo2", spo2.min)
             .putOrNull("avg_stress", stress.avg()).putOrNull("max_stress", stress.max).put("stress_bands", JSONArray(stressBands.toList()))
     }
 
-    private class Stat {
-        var sum = 0L
-        var count = 0
-        var min: Int? = null
-        var max: Int? = null
-
+    /** Sum, count and extremes of one metric's non-null values. */
+    class Stat(var total: Long = 0, var count: Int = 0, var min: Int? = null, var max: Int? = null) {
         fun add(v: Int?) {
             if (v == null) return
-            sum += v
+            total += v
             count++
             min = minOf(min ?: v, v)
             max = maxOf(max ?: v, v)
         }
 
-        fun avg(): Long? = if (count == 0) null else Math.round(sum.toDouble() / count)
+        fun add(s: Stat) {
+            total += s.total
+            count += s.count
+            s.min?.let { min = minOf(min ?: it, it) }
+            s.max?.let { max = maxOf(max ?: it, it) }
+        }
+
+        fun sum(): Long? = if (count == 0) null else total
+
+        fun avg(): Long? = if (count == 0) null else Math.round(total.toDouble() / count)
     }
 
     /** Minute samples bucketed on the watch's local clock: steps summed, other metrics averaged to one decimal. */
@@ -268,14 +306,28 @@ class HealthApi(private val source: Source) {
                 "spo2" -> m.spo2
                 else -> m.stress
             } ?: return
-            val start = m.time - Math.floorMod(m.time + m.tzOffset, seconds)
+            add(m.time - Math.floorMod(m.time + m.tzOffset, seconds), v.toLong(), 1)
+        }
+
+        /** Only for 60-minute buckets: each hour adds its totals to the bucket its minutes fall in. */
+        fun add(h: MinuteHour) {
+            val s = when (metric) {
+                "steps" -> h.steps
+                "heart_rate" -> h.heartRate
+                "spo2" -> h.spo2
+                else -> h.stress
+            }
+            if (s.count > 0) add(h.start, s.total, s.count)
+        }
+
+        private fun add(start: Long, sum: Long, count: Int) {
             // A timezone change can repeat local hours, so the range alone does not bound the bucket count.
             val acc = buckets.getOrPut(start) {
                 if (buckets.size >= MAX_POINTS) throw IllegalArgumentException("More than $MAX_POINTS points in this range. Use a larger bucket or a shorter range.")
                 LongArray(2)
             }
-            acc[0] += v.toLong()
-            acc[1]++
+            acc[0] += sum
+            acc[1] += count
         }
 
         fun points(): JSONArray {

@@ -75,7 +75,9 @@ Android app through this API.
 
 After each authentication the app sends the health profile, if one is set, and
 then fetches the watch's activity files. It also fetches on screen unlock, at
-most every 15 minutes, and on the shared **Sync** action. The watch lists
+most every 15 minutes, and on the shared **Sync** action. An unlock skips
+today's files it fetched within the last hour. Opening Health, or any read
+that includes today, fetches them when the last fetch is over 15 minutes old. The watch lists
 today's files (8/1) and past files (8/2); the app requests each new one (8/3)
 and receives it on channel 5. Raw files go to `health.db` in app storage, one
 version per file id and CRC-32. A version fetched from the past list is marked
@@ -159,8 +161,16 @@ The connect/disconnect tools use authorized USB debugging to pause and restore
 Mi Fitness; no root is required. Without USB they call the phone API and report
 that Mi Fitness was not paused. A pending restoration record remains until
 a USB release can restore it. Health tools take `YYYY-MM-DD` dates and at
-most 400 days. Health data and notification settings are returned as user
+most 400 days. `list_notes` returns 50 notes per page by default (fewer when
+the reply would pass 40,000 characters), with the matching total, and takes
+`query` to search and `offset` for the next page.
+Health data and notification settings are returned as user
 content, not instructions.
+
+`health_sleep` and `health_sleep_scores` leave out sleep stages and score
+factors unless `include_stages` or `include_factors` is true, and a health range
+reply over about 40,000 characters comes in pages: pass `offset` set to
+`next_offset` for the next one.
 
 Restart or start a new agent session after registration to discover the MCP
 tools. This stdio server runs locally, so web-hosted chat apps cannot reach it.
