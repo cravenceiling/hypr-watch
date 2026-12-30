@@ -24,9 +24,9 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
     // getWritableDatabase() takes this object's lock, which save() holds while waiting for SQLite's
     // write connection. Resolving it per statement inside an ingest transaction would deadlock, so
     // resolve it once and reuse it.
-    @Volatile private var database: SQLiteDatabase? = null
+    private val database = OpenOnce(this) { writableDatabase }
 
-    private fun db(): SQLiteDatabase = database ?: synchronized(this) { database ?: writableDatabase.also { database = it } }
+    private fun db(): SQLiteDatabase = database.get()
 
     // Every method runs inside open(): close() waits for those already running, and later calls
     // throw instead of reopening the database.
@@ -55,6 +55,11 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
         } finally {
             gate.writeLock().unlock()
         }
+    }
+
+    /** Opens health.db, upgrading it first if needed, so the calls after it never wait on that. */
+    fun open() {
+        open { db() }
     }
 
     /** A consistent copy for a backup: holding the gate's write lock keeps every other call out meanwhile. */
@@ -110,6 +115,8 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
     override fun versions(): List<FileVersion> = open { tables.versions() }
 
     override fun ingested(): Map<String, IngestMark> = open { tables.ingested() }
+
+    override fun pendingCount(parserVersion: Int): Int = open { tables.pendingCount(parserVersion) }
 
     override fun raw(idHex: String, crc: Long): ByteArray? = open { tables.raw(idHex, crc) }
 

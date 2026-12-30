@@ -297,6 +297,17 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             out
         }
 
+    /** The ids HealthIngest.pending() would return, for the equivalence test. */
+    fun pendingIds(parserVersion: Int): Set<String> =
+        sql.query(PENDING_IDS, listOf(parserVersion.toString())) { c ->
+            val out = HashSet<String>()
+            while (c.next()) out.add(c.string(0))
+            out
+        }
+
+    override fun pendingCount(parserVersion: Int): Int =
+        sql.query("SELECT COUNT(*) FROM ($PENDING_IDS)", listOf(parserVersion.toString())) { c -> c.next(); c.long(0).toInt() }
+
     override fun raw(idHex: String, crc: Long): ByteArray? {
         val size = sql.query("SELECT size FROM health_files WHERE id_hex=? AND crc=?", listOf(idHex, crc.toString())) { c -> if (c.next()) c.long(0) else null }
             ?: return null
@@ -654,6 +665,10 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val MINUTE_HOURS_UNBUILT = "minute_hours_unbuilt"
         // About 110 ms of the 3-year account's build on the host per chunk, so a file save waits at most that long.
         private const val MINUTE_HOURS_CHUNK = 60L
+        // HealthIngest.pending()'s rules: no mark, another version count, or another parser version.
+        private const val PENDING_IDS =
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
         private val DERIVED = listOf("health_minutes", "health_daily", "health_sleep", "health_manual", "health_workouts")
         private const val SLEEP_COLUMNS =
             "bed_time,wakeup_time,tz_offset,finished,breathing_quality,total_minutes,deep_minutes,light_minutes,rem_minutes,awake_minutes,source,stages," +
@@ -750,5 +765,23 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
 
         /** A version key as hex: 8 digits for a CRC-32, more for a later version that shares one. */
         fun crcHex(crc: Long): String = "%08x".format(crc)
+    }
+}
+
+/**
+ * health.db's handle, opened by the first [get] under [lock]. A failed open, a broken upgrade say, is
+ * kept and rethrown, so the upgrade runs once per service start instead of again on every later call.
+ */
+class OpenOnce<T : Any>(private val lock: Any, private val open: () -> T) {
+    @Volatile private var value: T? = null
+    @Volatile private var failure: Exception? = null
+
+    fun get(): T = value ?: synchronized(lock) {
+        value ?: failure?.let { throw IllegalStateException("Health database did not open", it) } ?: try {
+            open().also { value = it }
+        } catch (e: Exception) {
+            failure = e
+            throw e
+        }
     }
 }

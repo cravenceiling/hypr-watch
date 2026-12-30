@@ -106,11 +106,21 @@ class AlarmsFeature(
 
     // Settings mirror, written under labelLock, which is taken before lock, never inside it. Per id:
     // {"label", "time", "repeat"}, the alarm's time and day mask; without them until a list shows the alarm.
-    @Volatile private var labels = JSONObject()
+    // Null until the first write: until then labels() gives the saved labels, read on first use, not in
+    // install(), which runs on the main thread while health.db may still be upgrading.
+    @Volatile private var labels: JSONObject? = null
     private val labelLock = Object()
 
-    /** Set by a restore until the first list: a label whose alarm then has another time or repeat is dropped. Guarded by lock. */
-    private var checkLabels = false
+    private val savedLabels by lazy {
+        // Labels saved before they carried their alarm are plain text.
+        JSONObject().also { l -> host.settings.get("labels")?.let { saved -> for (k in saved.keys()) l.put(k, saved.optJSONObject(k) ?: JSONObject().put("label", saved.optString(k))) } }
+    }
+
+    /**
+     * Set by a restore until the first list: a label whose alarm then has another time or repeat is
+     * dropped. Null until that list reads the restore marker. Guarded by lock.
+     */
+    private var checkLabels: Boolean? = null
 
     /** Label writes so far, and the write that last set each label; written under labelLock. */
     @Volatile private var labelWrites = 0L
@@ -118,13 +128,7 @@ class AlarmsFeature(
 
     override fun install(host: FeatureHost) {
         this.host = host
-        labels = JSONObject()
-        // Labels saved before they carried their alarm are plain text.
-        host.settings.get("labels")?.let { saved -> for (k in saved.keys()) labels.put(k, saved.optJSONObject(k) ?: JSONObject().put("label", saved.optString(k))) }
-        synchronized(lock) {
-            reset()
-            checkLabels = host.settings.get(RESTORED)?.optBoolean("labels") == true
-        }
+        synchronized(lock) { reset() }
         host.on(TYPE, GET) { cmd ->
             synchronized(lock) {
                 received(GET, cmd)
@@ -277,10 +281,10 @@ class AlarmsFeature(
         // restore drops a label whose alarm has another time or repeat. Otherwise a label follows its
         // alarm's id, through edits made on the wrist or missed while the link was down.
         // labels is read before labelWrites, as setLabels needs.
-        val check = checkLabels
+        val check = checkLabels ?: (host.settings.get(RESTORED)?.optBoolean("labels") == true)
         checkLabels = false
         val specs = decoded.alarms.associate { it.id.toString() to it.spec }
-        val current = labels
+        val current = labels()
         val since = labelWrites
         if (check || current.keys().asSequence().any { !matches(current.getJSONObject(it), specs[it]) }) host.submit { followLabels(specs, check, since) }
     }
@@ -600,7 +604,9 @@ class AlarmsFeature(
             .put("label", labelOf(a.id))
     }
 
-    private fun labelOf(id: Long): Any = labels.optJSONObject(id.toString())?.optString("label")?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL
+    private fun labels(): JSONObject = labels ?: savedLabels
+
+    private fun labelOf(id: Long): Any = labels().optJSONObject(id.toString())?.optString("label")?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL
 
     /** A label as stored, with the time and repeat of the alarm it belongs to. */
     private fun entry(label: String, spec: Spec): JSONObject = JSONObject().put("label", label).put("time", clockText(spec.hour * 60 + spec.minute)).put("repeat", spec.days)
@@ -615,7 +621,7 @@ class AlarmsFeature(
      */
     private fun setLabels(vararg changes: Pair<Long, JSONObject?>) {
         synchronized(labelLock) {
-            val next = JSONObject(labels.toString())
+            val next = JSONObject(labels().toString())
             for ((id, label) in changes) {
                 val key = id.toString()
                 if (label == null) {
@@ -638,8 +644,9 @@ class AlarmsFeature(
      */
     private fun followLabels(specs: Map<String, Spec>, check: Boolean, since: Long) {
         synchronized(labelLock) {
-            val changes = labels.keys().asSequence().filter { (labelSetAt[it] ?: 0) <= since }.mapNotNull { key ->
-                val e = labels.getJSONObject(key)
+            val current = labels()
+            val changes = current.keys().asSequence().filter { (labelSetAt[it] ?: 0) <= since }.mapNotNull { key ->
+                val e = current.getJSONObject(key)
                 val spec = specs[key]
                 when {
                     matches(e, spec) -> null
