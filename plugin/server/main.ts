@@ -11,14 +11,14 @@ import { phone } from './phone.ts';
 
 // Claude Code saves a tool reply over about 50,000 characters to a file and shows the model only a 2 KB preview of it.
 const budget=40000,pagedKeys:Record<string,string>={health_days:'days',health_series:'points',health_sleep:'sessions',health_samples:'samples',health_workouts:'workouts',health_sleep_scores:'nights'};
-const text=(value:unknown)=>JSON.stringify(value,null,2);
+const text=(value:unknown)=>JSON.stringify(value);
 export function page(name:string,args:Record<string,unknown>,result:Record<string,unknown>):Record<string,unknown> {
   const key=pagedKeys[name],offset=args.offset??0;
   if(!key) return result;
   if(typeof offset!=='number' || !Number.isInteger(offset) || offset<0) throw new Error('offset must be an integer of 0 or more.');
   const all=result[key];
   if(!Array.isArray(all) || (!offset && text(result).length<=budget)) return result;
-  // Items are measured nested two deep, as they sit in the reply, so indentation counts; 200 is a first guess at the paging fields.
+  // Items are measured nested two deep, as they sit in the reply; 200 is a first guess at the paging fields.
   const {[key]:_,...rest}=result,items:unknown[]=[],nested=text([[]]).length;let size=text(rest).length+200;
   for(const item of all.slice(offset)) {size+=text([[item]]).length-nested+2;if(items.length && size>budget) break;items.push(item);}
   for(;;) {
