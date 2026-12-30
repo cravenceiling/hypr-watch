@@ -1705,6 +1705,9 @@ async function loadHealth() {
   health.data = { dates, bucket, days: days_, series, sleep, workouts, profile, scores };
   $('health-body').setAttribute('aria-busy', 'false');
   renderHealth();
+  // The range ends today, so these reads may have started a capture of today's files. Reading the status now lets
+  // the 1 s poll follow that capture and reload Health once it ends; the phone's 15-minute guard stops a second one.
+  refreshSync().catch(() => {});
 }
 
 function renderHealth() {
