@@ -666,3 +666,21 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         fun crcHex(crc: Long): String = "%08x".format(crc)
     }
 }
+
+/**
+ * health.db's handle, opened by the first [get] under [lock]. A failed open, a broken upgrade say, is
+ * kept and rethrown, so the upgrade runs once per service start instead of again on every later call.
+ */
+class OpenOnce<T : Any>(private val lock: Any, private val open: () -> T) {
+    @Volatile private var value: T? = null
+    @Volatile private var failure: Exception? = null
+
+    fun get(): T = value ?: synchronized(lock) {
+        value ?: failure?.let { throw IllegalStateException("Health database did not open", it) } ?: try {
+            open().also { value = it }
+        } catch (e: Exception) {
+            failure = e
+            throw e
+        }
+    }
+}
