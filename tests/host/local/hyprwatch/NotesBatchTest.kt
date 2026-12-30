@@ -50,8 +50,8 @@ object NotesBatchTest {
         val watch = WatchConnection().apply { loseCreate = true; lagAfterCreateMs = 5_000 }
         val sync = NotesSync(notes, watch)
         try {
-            val automatic = NotesSync::class.java.getDeclaredMethod("run").apply { isAccessible = true }
-            automatic.invoke(sync)
+            val automatic = NotesSync::class.java.getDeclaredMethod("run", Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+            automatic.invoke(sync, false)
             check(notes.meta("pending_write") != null && watch.creates == 1)
             try {
                 sync.sync().get(20, TimeUnit.SECONDS)

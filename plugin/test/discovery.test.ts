@@ -17,7 +17,7 @@ test('discovery retains all addresses, deduplicates endpoints and queries again'
     test.mock.method(browser,'stop',()=>{stopped=true;stop();});
     const service=new Bonjour.Service({name:'Test phone',type:'hyprwatch',port:8767,txt:{v:'1',id:phoneId,pair:'1'}},()=>{},()=>{});
     service.addresses=['192.0.2.1','192.0.2.2','192.0.2.1'];
-    onup?.(service);onup?.(service);
+    onup?.(service);
     return browser;
   });
   try {
@@ -25,6 +25,41 @@ test('discovery retains all addresses, deduplicates endpoints and queries again'
     assert.deepEqual(result,[{host:'192.0.2.1',port:8767,phone_id:phoneId,name:'Test phone',pairing:true},{host:'192.0.2.2',port:8767,phone_id:phoneId,name:'Test phone',pairing:true}]);
     assert.ok(queries>=2);assert.equal(stopped,true);
   } finally {mock.mock.restore();}
+});
+test('paired discovery returns as soon as the paired phone answers',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval','Date'],now:100000});
+  const find=Bonjour.prototype.find;
+  let announce:NonNullable<Parameters<Bonjour['find']>[1]>=()=>{};
+  t.mock.method(Bonjour.prototype,'find',function(this:Bonjour,options:Parameters<Bonjour['find']>[0],onup:Parameters<Bonjour['find']>[1]) {
+    const browser=find.call(this,options);
+    browser.stop();
+    announce=onup!;
+    return browser;
+  });
+  // bonjour-service emits one "up" per service name, carrying every address in that answer.
+  const answer=(id:string,addresses:string[])=>{
+    const service=new Bonjour.Service({name:'Test phone',type:'hyprwatch',port:8767,txt:{v:'1',id,pair:'0'}},()=>{},()=>{});
+    service.addresses=addresses;announce(service);
+  };
+  await t.test('returns every usable address without waiting for the deadline',async()=>{
+    const result=discover(2000,phoneId);
+    answer(phoneId,['fe80::1','192.0.2.1','192.0.2.2']);
+    assert.deepEqual(await result,[{host:'192.0.2.1',port:8767,phone_id:phoneId,name:'Test phone',pairing:false},{host:'192.0.2.2',port:8767,phone_id:phoneId,name:'Test phone',pairing:false}]);
+    assert.equal(Date.now(),100000);
+  });
+  for(const [name,id,addresses,expected] of [
+    ['only another phone answers','other',['192.0.2.1'],[{host:'192.0.2.1',port:8767,phone_id:'other',name:'Test phone',pairing:false}]],
+    ['the paired phone answers with only a link-local address',phoneId,['fe80::1'],[]],
+  ] as const) await t.test('waits the full deadline when '+name,async()=>{
+    let settled=false;
+    const result=discover(2000,phoneId).then(value=>{settled=true;return value;});
+    answer(id,[...addresses]);
+    t.mock.timers.tick(1999);
+    await Promise.resolve();
+    assert.equal(settled,false);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await result,expected);
+  });
 });
 test('native discovery parses cached macOS and Linux answers on repeated calls',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'hypr-discovery-')),path=process.env.PATH;

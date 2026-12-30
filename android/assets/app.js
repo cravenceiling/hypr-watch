@@ -42,6 +42,8 @@ const storage = {
 const state = {
   token: storage.get('sessionStorage', TOKEN_KEY),
   notes: [],
+  notesEtag: '',
+  notesKey: '',
   renderKey: '',
   status: null,
   sync: null,
@@ -94,6 +96,7 @@ async function api(path, method = 'GET', body, options = {}) {
       headers: {
         Authorization: 'Bearer ' + state.token,
         ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.etag ? { 'If-None-Match': options.etag } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
       signal: controller ? controller.signal : undefined,
@@ -105,10 +108,18 @@ async function api(path, method = 'GET', body, options = {}) {
   } finally {
     clearTimeout(timer);
   }
+  if (options.notes && response.status === 304) {
+    setReachable(true);
+    return null;
+  }
   let data = {};
   try {
     data = await response.json();
   } catch {
+    if (options.notes && response.ok) {
+      setReachable(false);
+      throw new ApiError(offlineMessage(), 0);
+    }
     /* Non-JSON error bodies fall through to the generic message. */
   }
   setReachable(true);
@@ -120,7 +131,7 @@ async function api(path, method = 'GET', body, options = {}) {
     throw new ApiError(data.error || 'Something went wrong. Try again.', response.status);
   }
   if (method !== 'GET') state.writeSeq++;
-  return data;
+  return options.notes ? { ...data, etag: response.headers.get('ETag') || '' } : data;
 }
 
 function report(error) {
@@ -201,18 +212,25 @@ async function refresh() {
   }
   const seq = ++state.refreshSeq;
   const writes = state.writeSeq;
-  const [list, status] = await Promise.all([api('notes'), api('status')]);
+  const [list, status] = await Promise.all([api('notes', 'GET', undefined, { notes: true, etag: state.notesEtag }), api('status')]);
   // A poll that started before this page's own save can answer after it. Applying that older list
   // would revert the open note, or report a just-created note as deleted. A later refresh renders instead.
   if (seq !== state.refreshSeq || writes !== state.writeSeq) return;
-  state.notes = list.notes;
+  let notesChanged = false;
+  if (list) {
+    state.notes = list.notes;
+    state.notesEtag = list.etag;
+    const key = JSON.stringify(list.notes);
+    notesChanged = key !== state.notesKey;
+    state.notesKey = key;
+  }
   state.status = status;
   state.sync = status.sync;
   state.loaded = true;
   // Repaint only when something visible changed; the minute bucket keeps relative times fresh.
   // List chips also depend on the watch connection and no-alert support.
-  const key = [JSON.stringify(list.notes), status.watch && status.watch.state, status.silent_notes_supported, Math.floor(Date.now() / 60000)].join('|');
-  if (key !== state.renderKey) {
+  const key = [status.watch && status.watch.state, status.silent_notes_supported, Math.floor(Date.now() / 60000)].join('|');
+  if (notesChanged || key !== state.renderKey) {
     state.renderKey = key;
     renderNotes();
   }
@@ -1222,7 +1240,7 @@ fitEditor();
  */
 const VIEWS = ['notes', 'health', 'settings', 'sleep'];
 const VIEW_PANES = { notes: 'list-pane', health: 'health-view', settings: 'settings-view', sleep: 'sleep-view' };
-const view = { current: 'notes', scroll: {} };
+const view = { current: 'notes', scroll: {}, pending: null };
 
 function viewFromHistory() {
   const name = history.state && history.state.view;
@@ -1244,8 +1262,10 @@ function showView(name, options = {}) {
   scheduleNotifPoll();
   syncLiveHeartRate();
   if (name === 'health') {
+    // Only a load renderSync starts here counts; one left from an earlier visit may be stuck.
+    const seq = health.seq;
     renderSync();
-    loadHealth();
+    if (health.seq === seq) loadHealth();
   } else if (name === 'sleep') {
     loadSleepNight(history.state.date || isoDate(new Date()));
   } else if (name === 'settings') {
@@ -1261,7 +1281,7 @@ function goToView(name) {
   if (view.current === 'sleep' && name === 'health') { history.back(); return; }
   if (view.current === 'sleep' && name === 'notes') { history.go(-2); return; }
   if (view.current === 'sleep' && name === 'settings') {
-    window.addEventListener('popstate', () => goToView(name), { once: true });
+    view.pending = name;
     history.back(); return;
   }
   if (name === view.current) {
@@ -1286,7 +1306,11 @@ $('tabs').addEventListener('click', (event) => {
 // Runs after the sheet's own popstate handler, which closes the sheet first.
 window.addEventListener('popstate', () => {
   if (editor.classList.contains('open')) return;
-  const name = viewFromHistory();
+  const name = view.pending || viewFromHistory();
+  if (view.pending) {
+    history.replaceState({ view: name }, '');
+    view.pending = null;
+  }
   if (name !== view.current) showView(name);
 });
 
@@ -1725,6 +1749,9 @@ async function loadHealth() {
   health.data = { dates, bucket, days: days_, series, sleep, workouts, profile, scores };
   $('health-body').setAttribute('aria-busy', 'false');
   renderHealth();
+  // The range ends today, so these reads may have started a capture of today's files. Reading the status now lets
+  // the 1 s poll follow that capture and reload Health once it ends; the phone's 15-minute guard stops a second one.
+  refreshSync().catch(() => {});
 }
 
 function renderHealth() {
@@ -4153,7 +4180,20 @@ $('faces-refresh').addEventListener('click', async () => {
 const faceCatalog = { items: [], page: 0, more: true, loading: false, error: '', selected: null, detailSeq: 0, starting: false, shownJob: null, installError: '' };
 const faceBitmaps = new Map();
 const facePreviewLoads = new WeakMap();
-let faceImageQueue = Promise.resolve();
+const faceImageWaiting = [];
+let faceImageLoads = 0;
+
+// Two at a time: the phone fetches two previews at once and makes a third wait or retry.
+function runFaceImages() {
+  while (faceImageLoads < 2 && faceImageWaiting.length) {
+    faceImageLoads++;
+    // Start on a microtask, like the old promise chain, so a view change in the same turn is seen.
+    Promise.resolve().then(faceImageWaiting.shift()).finally(() => {
+      faceImageLoads--;
+      runFaceImages();
+    });
+  }
+}
 
 function facePreview(id, index, name) {
   const preview = element('div', 'face-preview');
@@ -4177,7 +4217,7 @@ function queueFacePreview(preview, id, index) {
   load.pending = true;
   let retry = false;
   const key = `${id}/${index}`;
-  faceImageQueue = faceImageQueue.catch(() => {}).then(async () => {
+  faceImageWaiting.push(() => (async () => {
     if (!canvas.isConnected || view.current !== 'settings' || !$('sec-faces').open) return;
     let bitmap = faceBitmaps.get(key);
     if (!faceBitmaps.has(key)) {
@@ -4196,14 +4236,15 @@ function queueFacePreview(preview, id, index) {
     canvas.getContext('2d').drawImage(bitmap, 0, 0, 320, 385);
     placeholder.hidden = true;
     canvas.hidden = false;
-  }).catch(() => {}).finally(() => {
+  })().catch(() => {}).finally(() => {
     if (retry) {
       setTimeout(() => {
         load.pending = false;
         queueFacePreview(preview, id, index);
       }, 1000 * 2 ** (load.attempts - 1));
     } else load.pending = false;
-  });
+  }));
+  runFaceImages();
 }
 
 async function loadFaceCatalog() {
