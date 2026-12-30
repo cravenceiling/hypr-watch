@@ -8,7 +8,7 @@ export const REVOKED_ERROR='This computer was revoked on the phone. Run `npx hyp
 export class LanError extends Error {
   readonly kind:'connect'|'pin'|'revoked'|'request';
   readonly requestWritten:boolean;
-  constructor(message:string,kind:LanError['kind'],requestWritten:boolean) {super(message);this.kind=kind;this.requestWritten=requestWritten;}
+  constructor(message:string,kind:LanError['kind'],requestWritten:boolean,cause?:unknown) {super(message,{cause});this.kind=kind;this.requestWritten=requestWritten;}
 }
 export type Endpoint={host:string;port:number};
 export type JsonObject=Record<string,unknown>;
@@ -23,9 +23,9 @@ export async function lanRequest(endpoint:Endpoint,options:{path:string;method?:
     const socket=tls.connect({...endpoint,rejectUnauthorized:false,minVersion:'TLSv1.2'});
     const fail=(error:unknown)=>{
       if (settled) return;settled=true;clearTimeout(timer);socket.destroy();
-      reject(error instanceof LanError?error:new LanError(error instanceof Error?error.message:String(error),written?'request':'connect',written));
+      reject(error instanceof LanError?error:new LanError(error instanceof Error?error.message:String(error),written?'request':'connect',written,error));
     };
-    const timer=setTimeout(()=>fail(new Error('Phone connection timed out.')),options.connectTimeout??5000);
+    const timer=setTimeout(()=>fail(Object.assign(new Error('Phone connection timed out.'),{code:'ETIMEDOUT'})),options.connectTimeout??5000);
     socket.on('error',fail);
     socket.once('secureConnect',()=>{void (async()=>{
       const spki=spkiHash(socket);
