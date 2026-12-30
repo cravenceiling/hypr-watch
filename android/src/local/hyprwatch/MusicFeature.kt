@@ -101,11 +101,15 @@ class MusicFeature(private val clock: () -> Long = System::currentTimeMillis) : 
         }
     }
 
-    /** Debounces bursts of media callbacks (track change = metadata + state) into one push. */
+    /**
+     * Coalesces bursts of media callbacks (track change = metadata + state) into one push, 500 ms
+     * after the first. Re-arming on every callback would never push for a player that reports
+     * more often than that; the push reads the state when it runs, so later callbacks still count.
+     */
     private fun schedule() {
         if (!host.connected || !enabled()) return
         synchronized(lock) {
-            pending?.invoke()
+            if (pending != null) return
             pending = host.after(DEBOUNCE_MS) {
                 synchronized(lock) { pending = null }
                 push(force = false)
