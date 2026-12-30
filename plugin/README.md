@@ -35,8 +35,19 @@ music, watch faces, contacts, quick replies, notifications, health records, and
 health summaries, per-night sleep details and sleep score history. Firmware, raw health files, backups, and watch keys are not
 exposed. `sync_watch` starts or joins one notes and health sync, connecting
 when needed. Read `watch_status.sync` for progress, completion time and errors.
+`list_notes` returns one page of notes (50 by default, at most 200, and
+ending before the reply passes 40,000 characters) with `total` and `has_more`; pass `offset`
+for the next page or `query` to search titles, bodies and watch titles for
+every word, ignoring case and accents. The phone still sends the whole list; the MCP
+server keeps only the page. `hypr-watch notes` still prints every note.
 Wi-Fi serves the API only. Allow unrestricted battery use on the
 phone if agent access stops while idle.
+`health_sleep` leaves out each session's stages unless `include_stages` is true,
+and `health_sleep_scores` leaves out score factors unless `include_factors` is
+true; `health_sleep_night` returns one night in full. A health range reply that
+would pass about 40,000 characters comes in pages with `total`, `has_more` and
+`next_offset`; pass `offset` for the next page. Claude Code saves a tool reply
+over about 50,000 characters to a file and shows the model only its start.
 
 `HYPR_WATCH_TRANSPORT=auto` tries paired Wi-Fi first and falls back to USB only
 before a request is written. Changed identities and revoked credentials never

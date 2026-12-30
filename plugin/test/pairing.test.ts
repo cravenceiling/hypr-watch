@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { X509Certificate,createHash,pbkdf2Sync,createHmac,timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { pair,normaliseCode,pairingKey,pairingProof } from '../server/pairing.ts';
-import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR } from '../server/lan.ts';
+import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR,DAMAGED_ERROR } from '../server/lan.ts';
 import { createCall } from '../server/watch_client.ts';
 import { savePairing,readPairing,unpair,stateDir } from '../server/state.ts';
 import type { Pairing } from '../server/state.ts';
@@ -48,6 +49,27 @@ async function body(req:IncomingMessage):Promise<Record<string,unknown>> {
   return z.record(z.string(),z.unknown()).parse(JSON.parse(Buffer.concat(chunks).toString()));
 }
 function json(res:ServerResponse,status:number,value:unknown) {res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));}
+
+test('LAN requests decode gzip and keep plain responses and decoded limits',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'hypr-gzip-'));
+  const identity=certificate(dir,'phone');
+  const expected={notes:[{title:'A note ñ字',body:'a'.repeat(100000)}]};
+  const phone=await listen(identity,(req,res)=>{
+    assert.equal(req.headers['accept-encoding'],'gzip');
+    if(req.url==='/plain') {json(res,200,expected);return;}
+    const error=req.url==='/error',revoked=req.url==='/revoked';
+    const bytes=gzipSync(JSON.stringify(error?{error:'Try again later'}:expected));
+    res.writeHead(revoked?401:error?503:200,{'Content-Type':'application/json','Content-Encoding':'gzip'});
+    res.end(req.url==='/truncated'?bytes.subarray(0,bytes.length-8):req.url==='/corrupt'?Buffer.from('invalid gzip'):bytes);
+  });
+  try {
+    for(const path of ['/gzip','/plain']) assert.deepEqual((await lanRequest(phone.endpoint,{path,pin:identity.spki.toString('hex')})).body,expected);
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/gzip',maxResponseBytes:4096}),/Phone response is too large/);
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/error'}),error=>error instanceof LanError && error.kind==='request' && error.message==='Try again later');
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/revoked'}),error=>error instanceof LanError && error.kind==='revoked');
+    for(const path of ['/truncated','/corrupt']) await assert.rejects(lanRequest(phone.endpoint,{path}),error=>error instanceof LanError && error.kind==='request' && error.message===DAMAGED_ERROR);
+  } finally {await phone.close();rmSync(dir,{recursive:true,force:true});}
+});
 
 test('real TLS pairing, wrong codes, MITM relay, fake phone, pins, revoke and private persistence',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'hypr-pair-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;
@@ -206,6 +228,33 @@ for(const mode of ['auto','lan']) {
     assert.equal(saved[0].host,'192.0.2.4');assert.ok(saved[0].last_success_at);
   });
 }
+test('a discovery miss for the paired phone skips searching for 30 seconds',async t=>{
+  let clock=1000;
+  t.mock.method(performance,'now',()=>clock);
+  const paired:Pairing={phone_id:phoneId,phone_name:'Phone',agent_id:agentId,token,spki_sha256_hex:'00'.repeat(32),host:'192.0.2.1',port:8767};
+  let online=false;const searches:unknown[][]=[],attempts:string[]=[];
+  const call=createCall({mode:()=>'lan',pairing:()=>paired,save:()=>{},usb:async()=>assert.fail('USB must not run'),discover:async(...args)=>{searches.push(args);return [{host:'192.0.2.9',port:8767,phone_id:'other',name:'Other',pairing:false}];},lan:async endpoint=>{
+    attempts.push(endpoint.host);
+    if(!online) throw new LanError('offline','connect',false);
+    return {body:{ok:true},spki:Buffer.alloc(32)};
+  }});
+  const unreachable='The paired phone Phone is unreachable on Wi-Fi. Check that it is on the same network and Allow agents on Wi-Fi is enabled.';
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.deepEqual(searches,[[2000,phoneId]]);
+  clock+=12400;
+  await assert.rejects(call('status'),{message:'The paired phone Phone is unreachable on Wi-Fi. The last Wi-Fi search, 12 s ago, did not find it; the next one runs in 18 s. Check that it is on the same network and Allow agents on Wi-Fi is enabled.'});
+  clock+=17599;
+  await assert.rejects(call('status'),/The last Wi-Fi search, 30 s ago, did not find it; the next one runs in 1 s\./);
+  assert.deepEqual(searches,[[2000,phoneId]]);assert.deepEqual(attempts,['192.0.2.1','192.0.2.1','192.0.2.1']);
+  clock+=1;
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.equal(searches.length,2);
+  online=true;clock+=1000;
+  assert.deepEqual(await call('status'),{ok:true});
+  online=false;
+  await assert.rejects(call('status'),{message:unreachable});
+  assert.equal(searches.length,3);
+});
 test('paired phone unreachable without USB reports Wi-Fi and invalid note IDs never reach transport',async()=>{
   const paired:Pairing={phone_id:phoneId,phone_name:'Phone',agent_id:agentId,token,spki_sha256_hex:'00'.repeat(32),host:'192.0.2.1',port:8767};
   let attempts=0,discoveries=0;

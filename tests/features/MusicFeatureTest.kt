@@ -15,6 +15,7 @@ object MusicFeatureTest {
     private const val SONG_PLAYING = "08121001a201170a15080110282204536f6e672a0442616e64303d38c801"
     private const val SONG_PAUSED = "08121001a201170a15080210282204536f6e672a0442616e64303d38c801"
     private const val NEXT_PLAYING = "08121001a201170a150801102822044e6578742a0442616e64300038c801"
+    private const val NEXT_AT_VOL_50 = "08121001a201170a150801103222044e6578742a0442616e64300038c801"
 
     // SONG_PLAYING at position 10 s
     private const val SONG_AT_10 = "08121001a201170a15080110282204536f6e672a0442616e64300a38c801"
@@ -34,6 +35,8 @@ object MusicFeatureTest {
     fun main(args: Array<String>) {
         connectAndAsk()
         debounceAndDedupe()
+        singleCallback()
+        fastCallbacks()
         mediaKeys()
         routesAndSettings()
         disconnectMidDebounce()
@@ -114,6 +117,47 @@ object MusicFeatureTest {
         rig.phone.mediaChanged()
         rig.fire()
         check(rig.take() == listOf(NOTHING_VOL), "Session gone: state 0 with the last volume")
+    }
+
+    private fun singleCallback() {
+        var now = 0L
+        val rig = FeatureRig(MusicFeature { now })
+        rig.phone.playing = song
+        rig.connect()
+        rig.take()
+        rig.phone.playing = song.copy(title = "Next", positionMs = 0)
+        rig.phone.mediaChanged()
+        now = 499L
+        rig.advance(499)
+        check(rig.take().isEmpty(), "Nothing before 500 ms")
+        now = 500L
+        rig.advance(1)
+        check(rig.take() == listOf(NEXT_PLAYING), "One callback pushes at 500 ms")
+        now = 10_000L
+        rig.advance(9_500)
+        check(rig.take().isEmpty() && rig.watch.delays().isEmpty(), "And only once")
+    }
+
+    /** A player reporting every 250 ms, faster than the debounce, still gets its track change pushed. */
+    private fun fastCallbacks() {
+        var now = 0L
+        val rig = FeatureRig(MusicFeature { now })
+        rig.phone.playing = song
+        rig.connect()
+        rig.take()
+        val pushes = ArrayList<Pair<Long, String>>()
+        for (t in 0L..6_000L step 250) {
+            if (t > 0) {
+                now = t
+                rig.advance(250)
+            }
+            rig.take().forEach { pushes.add(t to it) }
+            // The track changes at 2 s; at 2.25 s the volume moves to 50, which the push must carry.
+            rig.phone.playing = if (t < 2_000) song.copy(positionMs = 61_900 + t) else song.copy(title = "Next", positionMs = t - 2_000)
+            if (t == 2_250L) rig.phone.volume = 50
+            rig.phone.mediaChanged()
+        }
+        check(pushes == listOf(2_500L to NEXT_AT_VOL_50), "The new track goes out 500 ms after it changed, with the latest state, once: $pushes")
     }
 
     private fun mediaKeys() {

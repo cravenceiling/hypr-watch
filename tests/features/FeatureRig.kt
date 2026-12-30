@@ -97,6 +97,12 @@ class FeatureRig(vararg installed: WatchFeature, val phone: FakePhone = FakePhon
         drain()
     }
 
+    /** Lets [ms] of virtual time pass on the watch's timers; see [FakeWatch.advance]. */
+    fun advance(ms: Long) {
+        watch.advance(ms)
+        drain()
+    }
+
     /** Runs submitted tasks, including those they submit. */
     fun drain() {
         while (true) (watch.tasks.removeFirstOrNull() ?: return)()
@@ -139,7 +145,11 @@ class FakeWatch(private val log: (String) -> Unit) : WatchPort {
     var chunks: ((ByteArray) -> Unit)? = null
     var acked: (() -> Unit)? = null
     val tasks = ArrayDeque<() -> Unit>()
-    private val timers = ArrayList<Pair<Long, () -> Unit>>()
+    /** Virtual time for [advance]; [fire] ignores it. */
+    var now = 0L
+
+    // (delay, due at, task)
+    private val timers = ArrayList<Triple<Long, Long, () -> Unit>>()
 
     override fun on(type: Int, sub: Int, handler: (Map<Int, List<Any>>) -> Unit) {
         handlers[type to sub] = handler
@@ -208,7 +218,7 @@ class FakeWatch(private val log: (String) -> Unit) : WatchPort {
     }
 
     override fun after(ms: Long, task: () -> Unit): () -> Unit {
-        val t = ms to task
+        val t = Triple(ms, now + ms, task)
         timers.add(t)
         return { timers.remove(t) }
     }
@@ -219,7 +229,19 @@ class FakeWatch(private val log: (String) -> Unit) : WatchPort {
     fun fire() {
         val due = ArrayList(timers)
         timers.clear()
-        for (t in due) t.second()
+        for (t in due) t.third()
+    }
+
+    /** Moves [now] on by [ms], running each timer task that falls due on the way, in time order. */
+    fun advance(ms: Long) {
+        val until = now + ms
+        while (true) {
+            val t = timers.filter { it.second <= until }.minByOrNull { it.second } ?: break
+            timers.remove(t)
+            now = t.second
+            t.third()
+        }
+        now = until
     }
 }
 
