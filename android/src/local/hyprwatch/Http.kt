@@ -8,7 +8,10 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.zip.Deflater
 import java.util.zip.GZIPOutputStream
 
@@ -23,6 +26,9 @@ object Http {
     class Head(val method: String, val path: String, val headers: Map<String, String>)
 
     const val MAX_BODY = 100_000
+
+    // A 1 KiB head paced at 4 kbit/s over 200 ms RTT takes about 2.3 s, including the response.
+    private const val HEAD_TIMEOUT_MS = 4_000
 
     /** The watch face upload's cap: a 6 MB face file in base64 inside JSON. */
     const val MAX_UPLOAD_BODY = 8 * 1024 * 1024
@@ -92,6 +98,31 @@ object Http {
             val (status, result) = outcome { route(request, if (large) body else ByteArray(0)) }
             // Loopback serves the WebView and USB forwarding, where compression only adds CPU work.
             json(out, status, result.toString(), if (compress) head.headers["accept-encoding"] ?: "" else null)
+        }
+    }
+
+    /** Bounds the whole request head, then restores the caller's read timeout for the body and route. */
+    fun serve(socket: Socket, handle: (Head, InputStream, OutputStream) -> Unit) {
+        val input = socket.getInputStream()
+        val out = socket.getOutputStream()
+        val timeout = socket.soTimeout
+        val start = System.nanoTime()
+        val headInput = object : InputStream() {
+            private var readTimeout = 0
+
+            override fun read(): Int {
+                val remaining = HEAD_TIMEOUT_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start).toInt()
+                if (remaining <= 0) throw SocketTimeoutException("HTTP request head timed out")
+                if (remaining != readTimeout) {
+                    socket.soTimeout = remaining
+                    readTimeout = remaining
+                }
+                return input.read()
+            }
+        }
+        serve(headInput, out) { head ->
+            socket.soTimeout = timeout
+            handle(head, input, out)
         }
     }
 

@@ -3,6 +3,14 @@ package local.hyprwatch
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPInputStream
 
 /** Requests refused before routing get a status and a JSON error instead of a closed socket. */
@@ -32,6 +40,90 @@ object HttpTest {
     }
 
     private fun statusAndBody(response: String): String = response.substringBefore("\r\n") + " " + response.substringAfter("\r\n\r\n")
+
+    private fun socketDeadlines() {
+        val workers = Executors.newFixedThreadPool(4)
+        val started = CountDownLatch(4)
+        val routed = AtomicInteger()
+        val sockets = java.util.Collections.synchronizedList(ArrayList<Socket>())
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { listener ->
+            val accept = Thread {
+                try {
+                    while (!listener.isClosed) {
+                        val socket = listener.accept()
+                        sockets.add(socket)
+                        workers.submit {
+                            socket.use { s ->
+                                try {
+                                    s.soTimeout = 40_000
+                                    started.countDown()
+                                    Http.serve(s) { head, input, out ->
+                                        routed.incrementAndGet()
+                                        Http.answer(head, input, out) { body, _ -> body }
+                                    }
+                                } catch (ignored: IOException) {
+                                }
+                            }
+                        }
+                    }
+                } catch (ignored: IOException) {
+                }
+            }
+            accept.start()
+            val idle = ArrayList<Socket>()
+            try {
+                repeat(4) { idle.add(Socket("127.0.0.1", listener.localPort)) }
+                check(started.await(2, TimeUnit.SECONDS), "Four workers are reading idle connections")
+                val start = System.nanoTime()
+                Socket("127.0.0.1", listener.localPort).use { client ->
+                    client.soTimeout = 6_000
+                    client.getOutputStream().write("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                    val response = client.getInputStream().readBytes().toString(Charsets.UTF_8)
+                    check(statusAndBody(response) == "HTTP/1.1 200 OK {}", "A real request finishes behind four idle sockets")
+                }
+                check(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 6_000, "Idle sockets release workers within six seconds")
+                check(routed.get() == 1, "Idle sockets never reach the route")
+
+                Socket("127.0.0.1", listener.localPort).use { client ->
+                    client.soTimeout = 6_000
+                    val trickle = Thread {
+                        try {
+                            repeat(12) {
+                                client.getOutputStream().write('G'.code)
+                                Thread.sleep(500)
+                            }
+                        } catch (ignored: IOException) {
+                        } catch (ignored: InterruptedException) {
+                        }
+                    }
+                    trickle.start()
+                    try {
+                        check(client.getInputStream().read() == -1, "A trickled request head has a total deadline")
+                        check(routed.get() == 1, "An unfinished request head never reaches the route")
+                    } finally {
+                        trickle.interrupt()
+                        trickle.join()
+                    }
+                }
+
+                Socket("127.0.0.1", listener.localPort).use { client ->
+                    client.soTimeout = 7_000
+                    client.getOutputStream().write("POST /api/notes HTTP/1.1\r\nContent-Length: 2\r\n\r\n{".toByteArray())
+                    Thread.sleep(4_500)
+                    client.getOutputStream().write('}'.code)
+                    val response = client.getInputStream().readBytes().toString(Charsets.UTF_8)
+                    check(statusAndBody(response) == "HTTP/1.1 200 OK {}", "A body can pause longer than the head deadline")
+                }
+            } finally {
+                idle.forEach { it.close() }
+                listener.close()
+                accept.join()
+                synchronized(sockets) { sockets.forEach { it.close() } }
+                workers.shutdownNow()
+                workers.awaitTermination(2, TimeUnit.SECONDS)
+            }
+        }
+    }
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -145,6 +237,7 @@ object HttpTest {
         }
         val loopback = exchange("GET /api/notes HTTP/1.1\r\nAccept-Encoding: gzip\r\n\r\n") { _, _ -> result }.first
         check(!loopback.contains("Content-Encoding:") && !loopback.contains("Vary:") && loopback.substringAfter("\r\n\r\n") == result.toString(), "WebView and USB ignore gzip even for large JSON")
+        socketDeadlines()
         println("HTTP framing: $assertions assertions passed")
     }
 }

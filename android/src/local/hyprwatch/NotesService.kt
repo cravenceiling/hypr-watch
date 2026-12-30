@@ -345,9 +345,7 @@ class NotesService : Service() {
         try {
             socket.use { s ->
                 s.soTimeout = 40000
-                val input = s.getInputStream()
-                val out = s.getOutputStream()
-                Http.serve(input, out) { head -> handle(head, input, out) }
+                Http.serve(s) { head, input, out -> handle(head, input, out) }
             }
         } catch (ignored: Exception) {
         }
