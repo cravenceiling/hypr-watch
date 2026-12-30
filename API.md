@@ -543,6 +543,9 @@ these differences:
   failures from one address within a minute, its connections are closed
   unanswered until that minute ends.
 - `/status` reads `connection: "Wi-Fi (TLS)"`.
+- A successful JSON reply of at least 64 KiB is gzipped (`Content-Encoding:
+  gzip`) when the request's `Accept-Encoding` allows it and gzip makes it
+  smaller; every other reply is plain.
 - At most 8 connections at once and 2 per remote address (one more is
   closed), 10 seconds for the TLS handshake, 40 seconds between reads. A
   connection that hasn't sent an authenticated, allowed request 15 seconds
