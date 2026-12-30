@@ -79,6 +79,19 @@ object FeaturesTest {
         FeatureRig(late)
         refuses("No registration after install") { late.host.on(9, 2) {} }
 
+        // Install runs on the main thread while health.db may upgrade; another thread, a location fix say, may read meanwhile.
+        var other: JSONObject? = null
+        val saved = MemSettings().apply { values["feature.probe.config"] = "{\"unit\":\"c\"}" }
+        FeatureRig(
+            Probe(install = { h ->
+                refuses("No settings read on the installing thread") { h.settings.get("config") }
+                refuses("No settings write on the installing thread") { h.settings.put("config", JSONObject()) }
+                Thread { other = h.settings.get("config") }.apply { start() }.join()
+            }),
+            settings = saved,
+        )
+        check(other?.getString("unit") == "c", "Another thread reads a setting during install: $other")
+
         val order = ArrayList<String>()
         val rig = FeatureRig(
             Probe("first", connect = { order.add("first"); throw IOException("boom") }),

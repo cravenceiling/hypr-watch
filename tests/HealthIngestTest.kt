@@ -19,6 +19,10 @@ interface TestHealth : HealthIngest.Store, HealthApi.Source {
 
     /** raw() throws for this id hex. */
     var failRaw: String?
+
+    fun versions(): List<FileVersion> = versions(0, Long.MAX_VALUE)
+
+    fun ingested(): Map<String, IngestMark> = ingested(0, Long.MAX_VALUE)
 }
 
 /**
@@ -43,9 +47,14 @@ class MemHealth : TestHealth {
 
     override fun minuteRows(): Int = rows.values.sumOf { it.minutes.size }
 
-    override fun versions() = files.flatMap { (id, vs) -> vs.map { FileVersion(id, it.crc, it.firstSeen, it.seq) } }
+    override fun lastSeq() = seq
 
-    override fun ingested(): Map<String, IngestMark> = HashMap(marks)
+    override fun versions(after: Long, through: Long) = files.filterValues { vs -> vs.any { it.seq > after && it.seq <= through } }
+        .flatMap { (id, vs) -> vs.filter { it.seq <= through }.map { FileVersion(id, it.crc, it.firstSeen, it.seq) } }
+
+    override fun ingested(after: Long, through: Long): Map<String, IngestMark> = HashMap(marks)
+
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long) = HealthIngest.pending(versions(after, through), ingested(after, through), parserVersion).size
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         if (idHex == failRaw) throw IllegalStateException("disk I/O error")
@@ -94,11 +103,11 @@ class MemHealth : TestHealth {
 }
 
 /** HealthTables on an in-memory SQLite database. */
-class SqlHealth(val sql: JdbcSql = JdbcSql()) : TestHealth {
+class SqlHealth(val sql: JdbcSql = JdbcSql(), create: Boolean = true) : TestHealth {
     val tables = HealthTables(sql)
 
     init {
-        tables.create()
+        if (create) tables.create()
     }
 
     override var failRaw: String? = null
@@ -109,9 +118,13 @@ class SqlHealth(val sql: JdbcSql = JdbcSql()) : TestHealth {
 
     override fun minuteRows(): Int = sql.rows("SELECT COUNT(*) FROM health_minutes").single().toInt()
 
-    override fun versions() = tables.versions()
+    override fun lastSeq() = tables.lastSeq()
 
-    override fun ingested() = tables.ingested()
+    override fun versions(after: Long, through: Long) = tables.versions(after, through)
+
+    override fun ingested(after: Long, through: Long) = tables.ingested(after, through)
+
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long) = tables.pendingCount(parserVersion, after, through)
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         if (idHex == failRaw) throw IllegalStateException("disk I/O error")
@@ -125,6 +138,8 @@ class SqlHealth(val sql: JdbcSql = JdbcSql()) : TestHealth {
     override fun dailySummaries(from: String, to: String) = tables.dailySummaries(from, to)
 
     override fun forEachMinute(from: String, to: String, block: (MinuteRow) -> Unit) = tables.forEachMinute(from, to, block)
+
+    override fun minuteHours(from: String, to: String) = tables.minuteHours(from, to)
 
     override fun sleepSessions(from: String, to: String, limit: Int, includeSignals: Boolean) = tables.sleepSessions(from, to, limit, includeSignals)
 
@@ -231,7 +246,10 @@ object HealthIngestTest {
         }
         kind = ""
         eq(snapshots[1], snapshots[0], "SQLite tables answer every query as the reference does")
+        watermark()
+        concurrentSaves()
         HealthTablesTest.run(::eq)
+        totalsInChunks()
         if (failures > 0) {
             System.err.println("$failures of $checks health ingest checks failed")
             exitProcess(1)
@@ -426,9 +444,8 @@ object HealthIngestTest {
             ),
         )
         val byHex = given.keys.associateBy { it.toHex() }
-        val ingest = HealthIngest(store) { raw ->
-            byHex[hexOf(raw.copyOf(7))]?.let { HealthParseResult.Parsed(it, given.getValue(it)) } ?: parseHealthFile(raw)
-        }
+        val parse = { raw: ByteArray -> byHex[hexOf(raw.copyOf(7))]?.let { HealthParseResult.Parsed(it, given.getValue(it)) } ?: parseHealthFile(raw) }
+        val ingest = HealthIngest(store, parse)
         val unsupported = file(HealthFileId(JAN1_PLUS1, 4, 9, HealthFileType.ACTIVITY, 0, HealthDetailType.DETAILS), ByteArray(8))
         val broken = file(HealthFileId(JAN1_PLUS1 + 60, 4, 1, HealthFileType.ACTIVITY, 6, HealthDetailType.DETAILS), byteArrayOf(-1, 0, 0, 0, 0, 2, 50)).also { it[it.size - 1]++ }
 
@@ -485,9 +502,12 @@ object HealthIngestTest {
         eq(files[todayId]?.getString("crc32"), "%08x".format(MemHealth.crcOf(v2)), "report shows the ingested version")
         eq(files[todayId]?.isNull("reason"), true, "parsed file has null reason")
 
-        store.forgetIngested()
-        eq(ingest.runNow { 800 }, 8, "re-ingest after forgetting marks parses every file again")
         ingest.shutdown()
+        // Marks change only through a running HealthIngest, so the restart is what finds them gone.
+        store.forgetIngested()
+        val restarted = HealthIngest(store, parse)
+        eq(restarted.runNow { 800 }, 8, "re-ingest after forgetting marks parses every file again")
+        restarted.shutdown()
         eq(store.minuteRows(), 3, "re-ingest keeps the newest version's rows")
     }
 
@@ -579,7 +599,7 @@ object HealthIngestTest {
             }
             eq(snapshot(store), expected, "order $n gives the same tables as one pass")
             store.forgetIngested()
-            ingest.runNow { 1 }
+            HealthIngest(store, parse).runNow { 1 }
             eq(snapshot(store), expected, "order $n then re-ingest of everything")
         }
         return expected
@@ -644,6 +664,174 @@ object HealthIngestTest {
         store.versions().sortedBy { it.seq }.forEach { v -> rebuilt.add(store.raw(v.idHex, v.crc)!!, v.firstSeen) }
         HealthIngest(rebuilt).runNow { 30 }
         eq(snapshot(rebuilt), snapshot(store), "same as a rebuild")
+        ingest.shutdown()
+    }
+
+    /** The ids a pass over every stored version would ingest. */
+    private fun fullScan(store: TestHealth): Set<String> =
+        HealthIngest.pending(store.versions(), store.ingested(), HealthIngest.PARSER_VERSION).map { it[0].idHex }.toSet()
+
+    /**
+     * After any sequence of saves (new versions, the same bytes again, a reused CRC-32, one landing
+     * while a pass reads or parses), passes, storage errors, imports, restarts (also in the middle of
+     * a pass), parser bumps and re-ingests,
+     * a pass ingests exactly the ids a full scan finds pending, and status counts them.
+     */
+    private fun watermark() {
+        for (seed in 1..6) {
+            val rnd = java.util.Random(seed.toLong())
+            val store = SqlHealth()
+            val ids = List(10) { HealthFileId(JAN1_PLUS1 + it * 86_400L, 4, 3, HealthFileType.ACTIVITY, 0, HealthDetailType.DETAILS) }
+            val stored = ArrayList<ByteArray>()
+            var at = 1_000L
+            var replaced = HashSet<String>()
+            var duringParse: (() -> Unit)? = null
+            var duringRead: (() -> Unit)? = null
+            val recording = object : TestHealth by store {
+                override fun versions(after: Long, through: Long) = store.versions(after, through).also { duringRead?.let { duringRead = null; it() } }
+
+                override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {
+                    store.replace(idHex, mark, rows, outcome, at)
+                    replaced.add(idHex)
+                }
+            }
+            fun start() = HealthIngest(recording) { raw ->
+                duringParse?.let { duringParse = null; it() }
+                parseHealthFile(raw)
+            }
+            var ingest = start()
+            fun save(raw: ByteArray, crc: Long = MemHealth.crcOf(raw)) {
+                val before = store.lastSeq()
+                val new = store.tables.save(raw.copyOf(7), crc, raw, rnd.nextBoolean(), at++)
+                val after = store.lastSeq()
+                check(if (new) after > before && store.versions().count { it.seq > before } == 1 else after == before,
+                    "seed $seed: a new version takes a rowid above every other, the same bytes take none")
+                if (new) stored.add(raw)
+            }
+            fun newVersion() = save(details(ids[rnd.nextInt(ids.size)].timestamp, 4, *Array(1 + rnd.nextInt(4)) { minute(rnd.nextInt(100), 60, 95, 20) }))
+            for (step in 0 until 300) {
+                val name = "seed $seed step $step"
+                when (rnd.nextInt(12)) {
+                    0, 1, 2 -> newVersion()
+                    3 -> if (stored.isNotEmpty()) save(stored[rnd.nextInt(stored.size)])
+                    // Other bytes under a CRC-32 already stored, as a damaged file's can repeat.
+                    4 -> if (stored.isNotEmpty()) save(details(ids[rnd.nextInt(ids.size)].timestamp, 4, minute(rnd.nextInt(100), 61, 95, 20)), MemHealth.crcOf(stored[0]))
+                    5, 6, 7 -> {
+                        val fail = if (rnd.nextInt(4) == 0) ids[rnd.nextInt(ids.size)].toHex() else null
+                        store.failRaw = fail
+                        if (rnd.nextInt(4) == 0) duringParse = { newVersion() }
+                        if (rnd.nextInt(4) == 0) duringRead = { newVersion() }
+                        val expected = fullScan(store) - setOfNotNull(fail)
+                        replaced = HashSet()
+                        val n = ingest.runNow { at++ }
+                        store.failRaw = null
+                        eq(replaced, expected, "$name: the pass ingests what a full scan finds")
+                        eq(n, expected.size, "$name: and counts it")
+                        duringParse = null
+                        duringRead = null
+                    }
+                    8 -> {
+                        duringParse = { ingest.shutdown() }
+                        ingest.runNow { at++ }
+                        duringParse = null
+                        ingest.shutdown()
+                        ingest = start()
+                    }
+                    9 -> {
+                        // An older app version's marks, then the update's restart.
+                        store.sql.exec("UPDATE health_ingest SET parser_version=? WHERE id_hex=?", HealthIngest.PARSER_VERSION - 1, ids[rnd.nextInt(ids.size)].toHex())
+                        ingest.shutdown()
+                        ingest = start()
+                    }
+                    10 -> store.tables.importRows(HealthRows(minutes = listOf(MinuteRow(JAN1_PLUS1 + rnd.nextInt(10) * 86_400L, 3600, 5, null, null, null, null, null))), false)
+                    11 -> {
+                        ingest.reingestAll()
+                        ingest.sync(emptySet()).get(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+                eq(ingest.status().getInt("pending"), fullScan(store).size, "$name: status counts what a full scan finds")
+            }
+            ingest.shutdown()
+        }
+    }
+
+    /**
+     * Saves on one connection while passes run on another, as the Bluetooth thread and the ingest
+     * thread share a WAL database: once the saves stop, one more pass leaves nothing pending, and
+     * the tables equal a rebuild from scratch.
+     */
+    private fun concurrentSaves() {
+        val path = java.io.File.createTempFile("health", ".db").apply { delete() }.path
+        fun open() = JdbcSql(java.sql.DriverManager.getConnection("jdbc:sqlite:$path")).apply {
+            conn.createStatement().use { it.execute("PRAGMA journal_mode=WAL"); it.execute("PRAGMA busy_timeout=10000") }
+        }
+        val saver = open()
+        HealthTables(saver).create()
+        val reader = SqlHealth(open(), create = false)
+        val ingest = HealthIngest(reader)
+        ingest.sync(emptySet()).get(5, java.util.concurrent.TimeUnit.SECONDS)
+        val rnd = java.util.Random(7)
+        val saves = HealthTables(saver)
+        repeat(400) { k ->
+            val ts = JAN1_PLUS1 + rnd.nextInt(20) * 86_400L
+            val raw = details(ts, 4, *Array(1 + rnd.nextInt(4)) { minute(rnd.nextInt(100), 60, 95, 20) })
+            if (saves.save(raw.copyOf(7), MemHealth.crcOf(raw), raw, false, 1_000L + k)) ingest.request()
+            if (k % 50 == 0) Thread.sleep(1)
+        }
+        ingest.sync(emptySet()).get(30, java.util.concurrent.TimeUnit.SECONDS)
+        eq(fullScan(reader), emptySet<String>(), "no version saved during a pass is left pending")
+        eq(ingest.status().getInt("pending"), 0, "status agrees")
+        ingest.shutdown()
+        val rebuilt = SqlHealth()
+        reader.versions().sortedBy { it.seq }.forEach { v -> rebuilt.add(reader.raw(v.idHex, v.crc)!!, v.firstSeen) }
+        HealthIngest(rebuilt).runNow { 1 }
+        eq(snapshot(reader), snapshot(rebuilt), "rows equal a rebuild")
+        for (s in listOf("", "-wal", "-shm")) java.io.File(path + s).delete()
+    }
+
+    /**
+     * Each chunk of the totals build is its own task on the ingest thread, so a sync queued during one
+     * runs before the next; a failed chunk ends the chain, and the next pass starts it again.
+     */
+    private fun totalsInChunks() {
+        val events = java.util.Collections.synchronizedList(ArrayList<String>())
+        val go = java.util.concurrent.Semaphore(0)
+        var left = 3
+        var chunks = 0
+        val ingest = HealthIngest(object : HealthIngest.Store {
+            override fun lastSeq() = 0L
+
+            override fun versions(after: Long, through: Long) = emptyList<FileVersion>().also { events.add("pass") }
+
+            override fun ingested(after: Long, through: Long) = emptyMap<String, IngestMark>()
+
+            override fun pendingCount(parserVersion: Int, after: Long, through: Long) = 0
+
+            override fun raw(idHex: String, crc: Long): ByteArray? = null
+
+            override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {}
+
+            override fun forgetIngested() {}
+
+            override fun buildPendingMinuteHours(): Boolean {
+                go.acquire()
+                if (++chunks == 2) {
+                    events.add("failed chunk")
+                    throw IllegalStateException("disk I/O error")
+                }
+                events.add("chunk")
+                return --left > 0
+            }
+        })
+        ingest.buildTotals()
+        repeat(4) {
+            val sync = ingest.sync(emptySet())
+            go.release()
+            sync.get()
+        }
+        eq(events, listOf("chunk", "pass", "failed chunk", "pass", "chunk", "pass", "chunk", "pass"),
+            "syncs run between the chunks of the totals build; the pass after a failed chunk resumes it, and it stops when none are left")
+        eq(ingest.status().getString("last_error"), "Ingest failed: disk I/O error", "a failed chunk shows in the status")
         ingest.shutdown()
     }
 

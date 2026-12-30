@@ -105,7 +105,7 @@ data class HealthRows(
 /** status is parsed, unsupported or invalid. */
 data class IngestOutcome(val status: String, val reason: String?)
 
-/** One stored version of a raw file; [seq] orders versions saved in the same second. */
+/** One stored version of a raw file; [seq] orders versions saved in the same second and only grows (see [HealthIngest.Store.versions]). */
 data class FileVersion(val idHex: String, val crc: Long, val firstSeen: Long, val seq: Long)
 
 /** How an id was ingested: [crc] of its newest version, and how many [versions] it had then. */
@@ -122,10 +122,22 @@ data class SleepCandidate(val fileRank: Long, val bedTime: Long, val wakeupTime:
  * depends only on the rows per id, never on ingest order. Raising [PARSER_VERSION] re-ingests every file.
  */
 class HealthIngest(private val store: Store, private val parse: (ByteArray) -> HealthParseResult = ::parseHealthFile) {
+    /**
+     * Marks change only through this object, and a stored version is never deleted, so every later
+     * version has a higher [FileVersion.seq] than all before it.
+     */
     interface Store {
-        fun versions(): List<FileVersion>
+        /** The highest [FileVersion.seq] stored, 0 when none. */
+        fun lastSeq(): Long
 
-        fun ingested(): Map<String, IngestMark>
+        /** Every version with a seq up to [through] of each id with a version above [after]. */
+        fun versions(after: Long, through: Long): List<FileVersion>
+
+        /** The marks of at least the ids [versions] returns for the same arguments. */
+        fun ingested(after: Long, through: Long): Map<String, IngestMark>
+
+        /** How many ids [pending] finds in [versions] and [ingested] for [after] and [through], counted in one query. */
+        fun pendingCount(parserVersion: Int, after: Long, through: Long): Int
 
         fun raw(idHex: String, crc: Long): ByteArray?
 
@@ -133,6 +145,9 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
         fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long)
 
         fun forgetIngested()
+
+        /** Builds one chunk of the read totals a schema upgrade left to build; false once none are left. */
+        fun buildPendingMinuteHours(): Boolean = false
     }
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "health-ingest").apply { isDaemon = true } }
@@ -157,6 +172,12 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     @Volatile
     private var running = false
 
+    // The lastSeq() read by the latest pass, once it ingested every id it found pending: no id is
+    // pending without a version above it, so later passes and status read only those ids. 0 reads
+    // every version: at start, after a pass that hit an error or stopped, and for reingestAll.
+    @Volatile
+    private var seen = 0L
+
     /** Queues one pass over files not yet ingested; requests made while a pass is queued coalesce. */
     fun request() {
         if (stopped || !queued.compareAndSet(false, true)) return
@@ -175,11 +196,37 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
 
     /** Drops every ingest mark so the next pass parses all raw files again. */
     fun reingestAll() = submit {
+        seen = 0
         store.forgetIngested()
         passed(runNow())
     }
 
+    /**
+     * Builds the totals a schema upgrade left to build, one chunk per task, so passes and syncs queued
+     * meanwhile run between chunks and a file save waits for one chunk at most. A process death resumes
+     * at the next start, a failed chunk at the next pass.
+     */
+    fun buildTotals() {
+        submit {
+            val more = try {
+                !stopped && store.buildPendingMinuteHours()
+            } catch (e: Exception) {
+                totalsFailed = true
+                throw e
+            }
+            if (more) buildTotals()
+        }
+    }
+
+    // Set when a chunk of the totals build fails, which ends its chain of tasks; read and reset by the next pass.
+    @Volatile
+    private var totalsFailed = false
+
     private fun passed(ingested: Int) {
+        if (totalsFailed) {
+            totalsFailed = false
+            buildTotals()
+        }
         if (unreported.addAndGet(ingested) > 0 && !queued.get()) {
             unreported.set(0)
             onIngested?.invoke()
@@ -203,8 +250,11 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     fun runNow(onError: (String, String) -> Unit = { _, _ -> }, clock: () -> Long = { System.currentTimeMillis() / 1000 }): Int {
         running = true
         try {
+            val after = seen
+            val through = store.lastSeq()
+            var clean = true
             var n = 0
-            for (versions in pending(store.versions(), store.ingested(), PARSER_VERSION)) {
+            for (versions in pending(store.versions(after, through), store.ingested(after, through), PARSER_VERSION)) {
                 if (stopped) break
                 val newest = versions[0]
                 try {
@@ -214,10 +264,12 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
                     n++
                 } catch (e: Exception) {
                     // A storage error may pass, so the id stays pending for the next pass.
+                    clean = false
                     failed(e, clock())
                     onError(newest.idHex, lastError!!)
                 }
             }
+            seen = if (clean && !stopped) through else 0
             return n
         } finally {
             running = false
@@ -247,10 +299,12 @@ class HealthIngest(private val store: Store, private val parse: (ByteArray) -> H
     }
 
     /** For GET /api/status: files waiting for ingest and the last ingest failure. */
-    fun status(): JSONObject =
-        JSONObject().put("pending", pending(store.versions(), store.ingested(), PARSER_VERSION).size)
+    fun status(): JSONObject {
+        val after = seen
+        return JSONObject().put("pending", store.pendingCount(PARSER_VERSION, after, store.lastSeq()))
             .put("running", running)
             .put("last_error", lastError ?: JSONObject.NULL).put("last_error_at", lastErrorAt ?: JSONObject.NULL)
+    }
 
     fun shutdown() {
         stopped = true

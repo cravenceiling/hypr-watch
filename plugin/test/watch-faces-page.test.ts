@@ -5,6 +5,8 @@ import { createContext, runInContext } from 'node:vm';
 
 const source = readFileSync(new URL('../../android/assets/app.js', import.meta.url), 'utf8');
 const section = source.slice(source.indexOf('/* ---------- Settings: watch faces'), source.indexOf('/* ---------- Settings: editable lists'));
+// Every stub settles at once, so one macrotask turn drains the preview queue.
+const idle = () => new Promise((resolve) => setImmediate(resolve));
 
 class Element {
   id = '';
@@ -81,26 +83,26 @@ function page(overrides: Record<string, unknown> = {}) {
 test('installed previews and catalog stay idle until Watch faces opens; misses last for the session', async () => {
   const { get, run, requests, previews } = page();
   await run('loadFaces()');
-  await run('faceImageQueue');
+  await idle();
   await run('loadFaceCatalog()');
   assert.deepEqual(previews, []);
   assert.deepEqual(requests, ['watch-faces']);
 
   run("view.current = 'settings'; renderFaces()");
-  await run('faceImageQueue');
+  await idle();
   assert.deepEqual(previews, []);
   get('sec-faces').open = true;
   get('sec-faces').listeners.get('toggle')!();
-  await run('faceImageQueue');
+  await idle();
   assert.equal(previews.length, 1);
   assert.ok(requests.some(path => path.startsWith('watch-faces/catalog?')));
   run('renderFaces()');
-  await run('faceImageQueue');
+  await idle();
   assert.equal(previews.length, 1);
 
   get('sec-faces').open = false;
   run("faceBitmaps.clear(); renderFaces()");
-  await run('faceImageQueue');
+  await idle();
   assert.equal(previews.length, 1);
 });
 
@@ -160,14 +162,14 @@ test('catalog cards resume skipped previews when Settings or Watch faces reopens
     const card = get('catalog-list').children[0];
     if (hidden === 'settings') run("view.current = 'notes'");
     else get('sec-faces').open = false;
-    await run('faceImageQueue');
+    await idle();
     assert.equal(requests, 0);
     if (hidden === 'settings') run("showView('settings')");
     else {
       get('sec-faces').open = true;
       get('sec-faces').listeners.get('toggle')!();
     }
-    await run('faceImageQueue');
+    await idle();
     assert.equal(requests, 1);
     assert.equal(get('catalog-list').children[0], card);
     assert.equal(card.querySelector('.face-preview')!.children[1].hidden, false);
@@ -183,22 +185,22 @@ test('transient preview failures retry with backoff and stop after three retries
     } });
     get('sec-faces').open = true;
     run("view.current = 'settings'; faceCatalog.items = [{id: '123', name: 'Example', size: 1000}]; renderFaceCatalog()");
-    await run('faceImageQueue');
+    await idle();
     for (const ms of [1000, 2000, 4000]) {
       assert.equal(timers.size, 1);
       const [id, timer] = [...timers][0];
       assert.equal(timer.ms, ms);
       run('renderFaceCatalog()');
-      await run('faceImageQueue');
+      await idle();
       assert.equal(timers.size, 1);
       timers.delete(id);
       timer.callback();
-      await run('faceImageQueue');
+      await idle();
     }
     assert.equal(requests, 4);
     assert.equal(timers.size, 0);
     run('renderFaceCatalog()');
-    await run('faceImageQueue');
+    await idle();
     assert.equal(requests, 4);
     const canvas = get('catalog-list').children[0].querySelector('.face-preview')!.children[1];
     assert.equal(canvas.hidden, !recovers);
@@ -213,16 +215,44 @@ test('preview retries pause when hidden and resume without resetting the attempt
   } });
   get('sec-faces').open = true;
   run("view.current = 'settings'; faceCatalog.items = [{id: '123', name: 'Example', size: 1000}]; renderFaceCatalog()");
-  await run('faceImageQueue');
+  await idle();
   run("view.current = 'notes'");
   const [id, timer] = [...timers][0];
   timers.delete(id);
   timer.callback();
-  await run('faceImageQueue');
+  await idle();
   assert.equal(requests, 1);
   assert.equal(timers.size, 0);
   run("showView('settings')");
-  await run('faceImageQueue');
+  await idle();
   assert.equal(requests, 2);
   assert.equal([...timers.values()][0].ms, 2000);
+});
+
+test('catalog previews load two at a time in order, and a 409 retries without blocking the rest', async () => {
+  const fetches: { path: string; resolve: (response: unknown) => void }[] = [];
+  const { get, run, timers } = page({ fetch: (path: string) => new Promise((resolve) => fetches.push({ path, resolve })) });
+  const ok = { ok: true, status: 200, blob: async () => ({}) };
+  get('sec-faces').open = true;
+  run("view.current = 'settings'; faceCatalog.items = [1, 2, 3, 4, 5].map((id) => ({id: String(id), name: 'Face ' + id, size: 1000})); renderFaceCatalog()");
+  await idle();
+  assert.deepEqual(fetches.map((f) => f.path), ['/api/watch-faces/catalog/1/preview/0', '/api/watch-faces/catalog/2/preview/0']);
+  fetches[1].resolve({ ok: false, status: 409, json: async () => ({ error: 'Another preview is loading; try again' }) });
+  await idle();
+  assert.equal(fetches.length, 3);
+  assert.equal(fetches[2].path, '/api/watch-faces/catalog/3/preview/0');
+  assert.deepEqual([...timers.values()].map((t) => t.ms), [1000]);
+  for (const f of [fetches[0], fetches[2]]) f.resolve(ok);
+  await idle();
+  assert.deepEqual(fetches.slice(3).map((f) => f.path), ['/api/watch-faces/catalog/4/preview/0', '/api/watch-faces/catalog/5/preview/0']);
+  for (const f of fetches.slice(3)) f.resolve(ok);
+  const [id, timer] = [...timers][0];
+  timers.delete(id);
+  timer.callback();
+  await idle();
+  assert.equal(fetches[5].path, '/api/watch-faces/catalog/2/preview/0');
+  fetches[5].resolve(ok);
+  await idle();
+  assert.equal(fetches.length, 6);
+  assert.deepEqual(get('catalog-list').children.map((card) => card.querySelector('.face-preview')!.children[1].hidden), [false, false, false, false, false]);
 });
