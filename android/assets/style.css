@@ -690,6 +690,11 @@ h2.section-title::before,
   display: flex;
   align-items: flex-start;
   transition: background-color 120ms ease;
+  /* Thousands of notes: lay out only the cards near the viewport. */
+  content-visibility: auto;
+  /* WebView before 95 drops the auto form; without this line off-screen cards collapse to 0 height. */
+  contain-intrinsic-size: 96px;
+  contain-intrinsic-size: auto 96px;
 }
 
 .note + .note,
@@ -730,6 +735,11 @@ h2.section-title::before,
   width: 48px;
   height: 48px;
   border-radius: 0;
+}
+
+/* Inside the button: the card's content-visibility clips anything drawn past its edges. */
+.check:focus-visible {
+  outline-offset: -2px;
 }
 
 .check .box {

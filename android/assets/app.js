@@ -371,7 +371,8 @@ function relativeTime(ms) {
   return dateText(ms);
 }
 
-function noteItem(note) {
+/** Everything a card shows besides its time text and selection mark comes from note and info: they are its cache key. */
+function noteItem(note, info) {
   const item = element('li', 'note' + (note.done ? ' is-done' : ''));
   item.dataset.id = note.id;
 
@@ -405,7 +406,6 @@ function noteItem(note) {
   }
 
   const meta = element('div', 'note-meta');
-  const info = watchInfo(note);
   if (info && info.label) {
     const chip = element('span', 'chip ' + info.tone);
     chip.append(svgIcon(info.icon), document.createTextNode(info.label));
@@ -433,18 +433,63 @@ function restoreFocus(key) {
   if (target) target.focus({ preventScroll: true });
 }
 
+// One card per note id, kept across renders, so a search keystroke or a poll rebuilds only the cards that changed.
+const noteCards = new Map();
+
+function noteCard(note) {
+  const info = watchInfo(note);
+  const key = JSON.stringify([note, info]);
+  let card = noteCards.get(note.id);
+  if (!card || card.key !== key) {
+    const node = noteItem(note, info);
+    card = {
+      key,
+      node,
+      open: node.querySelector('.note-open'),
+      time: node.querySelector('time'),
+      text: [note.title, note.body, note.watch_title].join('\n').toLocaleLowerCase(),
+    };
+    noteCards.set(note.id, card);
+  } else {
+    // A kept card shows what a fresh one would: the time as of now, and the selection mark,
+    // which markSelectedCard may have moved since the card was built.
+    const time = relativeTime(note.updated_at);
+    if (card.time.textContent !== time) card.time.textContent = time;
+    const current = note.id === state.selectedId && !isMobile();
+    if (card.open.hasAttribute('aria-current') !== current) {
+      if (current) card.open.setAttribute('aria-current', 'true');
+      else card.open.removeAttribute('aria-current');
+    }
+  }
+  return card;
+}
+
+/** Makes list's child nodes exactly nodes, in order, moving only the cards that are out of place. */
+function placeCards(list, nodes) {
+  const wanted = new Set(nodes);
+  // Also drops the loading skeletons and the whitespace around them, so an empty list still matches :empty.
+  for (const child of [...list.childNodes]) if (!wanted.has(child)) child.remove();
+  let next = list.firstChild;
+  for (const node of nodes) {
+    if (node === next) next = next.nextSibling;
+    else list.insertBefore(node, next);
+  }
+}
+
 function renderNotes() {
   const query = $('search').value.trim().toLocaleLowerCase();
-  const matches = (note) =>
-    !query || [note.title, note.body, note.watch_title].join('\n').toLocaleLowerCase().includes(query);
+  const cards = new Map(state.notes.map((note) => [note, noteCard(note)]));
+  const ids = new Set(state.notes.map((note) => note.id));
+  for (const id of noteCards.keys()) if (!ids.has(id)) noteCards.delete(id);
+  const matches = (note) => !query || cards.get(note).text.includes(query);
   const active = state.notes.filter((note) => !note.done);
   const done = state.notes.filter((note) => note.done);
   const activeShown = active.filter(matches);
   const doneShown = done.filter(matches);
   const keep = focusKey();
 
-  $('notes').replaceChildren(...activeShown.map(noteItem));
-  $('done-notes').replaceChildren(...doneShown.map(noteItem));
+  placeCards($('notes'), activeShown.map((note) => cards.get(note).node));
+  placeCards($('done-notes'), doneShown.map((note) => cards.get(note).node));
   $('notes').setAttribute('aria-busy', 'false');
 
   const none = state.notes.length === 0;
@@ -1151,7 +1196,7 @@ fitEditor();
  */
 const VIEWS = ['notes', 'health', 'settings', 'sleep'];
 const VIEW_PANES = { notes: 'list-pane', health: 'health-view', settings: 'settings-view', sleep: 'sleep-view' };
-const view = { current: 'notes', scroll: {} };
+const view = { current: 'notes', scroll: {}, pending: null };
 
 function viewFromHistory() {
   const name = history.state && history.state.view;
@@ -1173,8 +1218,10 @@ function showView(name, options = {}) {
   scheduleNotifPoll();
   syncLiveHeartRate();
   if (name === 'health') {
+    // Only a load renderSync starts here counts; one left from an earlier visit may be stuck.
+    const seq = health.seq;
     renderSync();
-    loadHealth();
+    if (health.seq === seq) loadHealth();
   } else if (name === 'sleep') {
     loadSleepNight(history.state.date || isoDate(new Date()));
   } else if (name === 'settings') {
@@ -1190,7 +1237,7 @@ function goToView(name) {
   if (view.current === 'sleep' && name === 'health') { history.back(); return; }
   if (view.current === 'sleep' && name === 'notes') { history.go(-2); return; }
   if (view.current === 'sleep' && name === 'settings') {
-    window.addEventListener('popstate', () => goToView(name), { once: true });
+    view.pending = name;
     history.back(); return;
   }
   if (name === view.current) {
@@ -1215,7 +1262,11 @@ $('tabs').addEventListener('click', (event) => {
 // Runs after the sheet's own popstate handler, which closes the sheet first.
 window.addEventListener('popstate', () => {
   if (editor.classList.contains('open')) return;
-  const name = viewFromHistory();
+  const name = view.pending || viewFromHistory();
+  if (view.pending) {
+    history.replaceState({ view: name }, '');
+    view.pending = null;
+  }
   if (name !== view.current) showView(name);
 });
 
