@@ -91,7 +91,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             4 -> for (t in DERIVED + "health_ingest") sql.exec("DROP TABLE $t")
             // Marks without a version count make every id pending once.
             5 -> sql.exec("ALTER TABLE health_ingest ADD COLUMN versions INTEGER NOT NULL DEFAULT 0")
-            6, 7, 8, 9 -> {}
+            6, 7, 8, 9, 10 -> {}
             else -> throw IllegalStateException("Unsupported database upgrade")
         }
         if (oldVersion < 5) createDerived()
@@ -112,6 +112,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
             sql.exec("DROP INDEX health_minutes_date")
             sql.exec(MINUTES_DATE_INDEX)
         }
+        if (oldVersion in 5..10) sql.exec(SLEEP_LENGTH_INDEX)
         if (oldVersion in 5..9) sql.exec(MINUTE_HOURS)
         // Every upgrade empties the totals, so a version that changes which minute rows the reads show
         // changes them too. Ingest builds them again in chunks (buildPendingMinuteHours): building all of
@@ -154,6 +155,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
                 else -> sql.exec("CREATE INDEX ${t}_date ON $t(date)")
             }
         }
+        sql.exec(SLEEP_LENGTH_INDEX)
         // versions: how many versions the id had when ingested; a new one makes the id pending again.
         // seq: the ingest's number (see ingestSeq).
         sql.exec(
@@ -319,14 +321,21 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
     override fun replace(idHex: String, mark: IngestMark, rows: HealthRows, outcome: IngestOutcome, at: Long) {
         val rank = requireNotNull(HealthFileId.fromHex(idHex)) { "Invalid file id" }.rank
         sql.transaction {
-            val hadSleep = sql.query("SELECT 1 FROM health_sleep WHERE file_rank=? LIMIT 1", listOf(rank.toString())) { c -> c.next() }
+            // The times the file's nights covered before and after; a night covers bed to wakeup time, or its bed time if it wakes earlier.
+            var span = sql.query("SELECT min(bed_time),max(max(bed_time,wakeup_time)) FROM health_sleep WHERE file_rank=?", listOf(rank.toString())) { c ->
+                if (c.next() && !c.isNull(0)) longArrayOf(c.long(0), c.long(1)) else null
+            }
             writeMinutes("file_rank=$rank", emptyList(), rows.minutes, rank)
             for (t in DERIVED - "health_minutes") sql.exec("DELETE FROM $t WHERE file_rank=?", rank)
             insert(DAILY, rows.daily, rank)
             insert(SLEEP, rows.sleep, rank)
             insert(MANUAL, rows.manual, rank)
             insert(WORKOUTS, rows.workouts, rank)
-            if (hadSleep || rows.sleep.isNotEmpty()) markSleepWinners()
+            for (r in rows.sleep) {
+                val end = maxOf(r.bedTime, r.wakeupTime)
+                span = span?.let { longArrayOf(minOf(it[0], r.bedTime), maxOf(it[1], end)) } ?: longArrayOf(r.bedTime, end)
+            }
+            if (span != null) markSleepWinners(span)
             val seq = ingestSeq() + 1
             setting(INGEST_SEQ, seq.toString())
             sql.exec(
@@ -336,12 +345,53 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         }
     }
 
-    /** Sets win=1 on exactly the rows [HealthIngest.sleepWinners] picks from all sleep rows, writing only rows that change. */
-    private fun markSleepWinners() {
-        val rows = sql.query("SELECT file_rank,bed_time,wakeup_time,finished,source,win FROM health_sleep", emptyList()) { c ->
+    /**
+     * Sets win=1 on exactly the rows [HealthIngest.sleepWinners] picks from all sleep rows, writing only rows that change.
+     * Given the [span] of times a file's nights covered before and after it changed, reads only the
+     * rows chained to it by overlap: two rows are the same night only if both cover an instant from bed
+     * to wakeup time, so no other row's pick can change. That relies on every stored pick being current:
+     * a change to the rules in sleepWinners needs one pass without a span.
+     */
+    private fun markSleepWinners(span: LongArray? = null) {
+        fun read(where: String, args: List<String>) = sql.query("SELECT file_rank,bed_time,wakeup_time,finished,source,win FROM health_sleep$where", args) { c ->
             val out = ArrayList<Pair<SleepCandidate, Boolean>>()
             while (c.next()) out.add(SleepCandidate(c.long(0), c.long(1), c.long(2), c.long(3) != 0L, c.long(4).toInt()) to (c.long(5) != 0L))
             out
+        }
+        var rows: List<Pair<SleepCandidate, Boolean>>
+        if (span == null) {
+            rows = read("", emptyList())
+        } else {
+            // A row that reaches a time went to bed at most this long before it; the last entry of health_sleep_length.
+            val longest = sql.query("SELECT wakeup_time-bed_time FROM health_sleep ORDER BY wakeup_time-bed_time DESC LIMIT 1", emptyList()) { c ->
+                if (c.next()) maxOf(c.long(0), 0L) else 0L
+            }
+            // Read the rows that reach 2 days either side, then grow the span by every row that reaches it
+            // until none does. If it stays within what was read, those are all the rows that reach it;
+            // otherwise read twice as far.
+            var margin = 86_400L
+            var lo: Long
+            var hi: Long
+            var near: List<Pair<SleepCandidate, Boolean>>
+            do {
+                margin *= 2
+                val from = span[0] - margin
+                val to = span[1] + margin
+                near = read(" WHERE bed_time BETWEEN ? AND ? AND (bed_time>=? OR wakeup_time>=?) ORDER BY bed_time", listOf((from - longest).toString(), to.toString(), from.toString(), from.toString()))
+                lo = span[0]
+                hi = span[1]
+                do {
+                    val width = hi - lo
+                    // In bed time order and back, so a chain in either direction joins in one pass.
+                    for ((c, _) in near + near.asReversed()) {
+                        if (c.bedTime <= hi && maxOf(c.bedTime, c.wakeupTime) >= lo) {
+                            lo = minOf(lo, c.bedTime)
+                            hi = maxOf(hi, c.wakeupTime)
+                        }
+                    }
+                } while (hi - lo != width)
+            } while (lo < from || hi > to)
+            rows = near.filter { (c, _) -> c.bedTime <= hi && maxOf(c.bedTime, c.wakeupTime) >= lo }
         }
         val winners = HealthIngest.sleepWinners(rows.map { it.first }).toHashSet()
         for ((c, won) in rows) {
@@ -651,7 +701,7 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
     private class Derived<T>(val name: String, val columns: String, val keySql: String, val key: (T) -> String, val values: (T, Long) -> Array<Any?>)
 
     companion object {
-        const val VERSION = 10
+        const val VERSION = 11
 
         /**
          * file_rank of imported rows. Watch files' ranks are non-negative (HealthFileId.rank), so ingest
@@ -694,6 +744,9 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val MINUTES_DATE_INDEX = "CREATE INDEX health_minutes_date ON health_minutes(date,file_rank)"
 
         private const val FILES_INDEX = "CREATE INDEX IF NOT EXISTS health_files_versions ON health_files(id_hex,first_seen,crc,complete)"
+
+        // Version 10: an ingest reads the longest night from here instead of from every sleep row.
+        private const val SLEEP_LENGTH_INDEX = "CREATE INDEX IF NOT EXISTS health_sleep_length ON health_sleep(wakeup_time-bed_time)"
 
         /** True for a row of [table] (aliased [row]) unless a higher-ranked file has a row with the same [key]. */
         private fun latest(table: String, row: String, vararg key: String): String =
