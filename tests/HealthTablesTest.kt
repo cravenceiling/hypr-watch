@@ -294,6 +294,9 @@ object HealthTablesTest {
             "new, grown, old-parser and mismatched-count files wait, even with no derived rows or an oversized newer version")
         eq(tables.pendingIds(4), HealthIngest.pending(tables.versions(), tables.ingested(), 4).map { it[0].idHex }.toSet(),
             "SQL matches the reference despite clock rollback, tied timestamps, different CRC, parse outcomes, imports and orphan marks")
+        eq(tables.pendingIds(4, 5, 12), setOf("03000000000301", "04000000000301", "07000000000301", "08000000000301", "09000000000301"),
+            "after rowid 5, only ids with a later version are looked at, with all their versions")
+        eq(tables.pendingIds(4, 0, 2), setOf("01000000000301"), "versions above through are left out")
         val ingest = HealthIngest(tables)
         try {
             eq(ingest.status().getInt("pending"), 6, "status counts the pending SQL set")
@@ -326,21 +329,44 @@ object HealthTablesTest {
                         id, 1L + r.nextInt(5), if (r.nextBoolean()) parser else 2 + r.nextInt(5), if (r.nextBoolean()) versions else r.nextInt(6))
                 }
             }
-            val reference = HealthIngest.pending(t.versions(), t.ingested(), parser).map { it[0].idHex }.toSet()
-            if (t.pendingIds(parser) != reference || t.pendingCount(parser) != reference.size) mismatches++
+            // Every version, then a random watermark and bound, as the passes after the first read them.
+            val last = t.lastSeq()
+            val after = r.nextInt(last.toInt() + 1).toLong()
+            for ((from, through) in listOf(0L to Long.MAX_VALUE, after to after + r.nextInt((last - after).toInt() + 2))) {
+                val reference = HealthIngest.pending(t.versions(from, through), t.ingested(from, through), parser).map { it[0].idHex }.toSet()
+                if (t.pendingIds(parser, from, through) != reference || t.pendingCount(parser, from, through) != reference.size) mismatches++
+            }
         }
-        eq(mismatches, 0, "SQL matches HealthIngest.pending() on 300 random stores")
+        eq(mismatches, 0, "SQL matches HealthIngest.pending() on 300 random stores, with and without a watermark")
     }
 
-    /** Version reads and seen() must not touch the rows behind the raw BLOBs. */
+    /** Every ingest pass and /api/status poll reads versions; those reads and seen() must not touch the rows behind the raw BLOBs. */
     private fun plans() {
         val sql = JdbcSql()
         HealthTables(sql).create()
         eq(
-            sql.rows("EXPLAIN QUERY PLAN SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions").map { it.substringAfterLast("|") },
+            sql.rows("EXPLAIN QUERY PLAN SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE rowid<=?").map { it.substringAfterLast("|") },
             listOf("SCAN health_files USING COVERING INDEX health_files_versions"),
-            "versions() reads the covering index",
+            "a full read of versions reads the covering index",
         )
+        val added = "id_hex IN (SELECT id_hex FROM health_files WHERE rowid>? AND rowid<=?)"
+        eq(
+            sql.rows("EXPLAIN QUERY PLAN SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE rowid<=? AND $added")
+                .map { it.substringAfterLast("|") },
+            listOf("SEARCH health_files USING COVERING INDEX health_files_versions (id_hex=?)", "LIST SUBQUERY 1",
+                "SEARCH health_files USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)", "CREATE BLOOM FILTER"),
+            "versions since a pass seek the new rowids, then those ids in the covering index",
+        )
+        eq(
+            sql.rows("EXPLAIN QUERY PLAN SELECT id_hex,crc,parser_version,versions FROM health_ingest WHERE $added").map { it.substringAfterLast("|") },
+            listOf("SEARCH health_ingest USING INDEX sqlite_autoindex_health_ingest_1 (id_hex=?)", "LIST SUBQUERY 1",
+                "SEARCH health_files USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)", "CREATE BLOOM FILTER"),
+            "and the marks of only those ids",
+        )
+        val pendingPlan = sql.rows("EXPLAIN QUERY PLAN SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions WHERE rowid<=? AND $added " +
+            "GROUP BY id_hex) f LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?").map { it.substringAfterLast("|") }
+        eq(listOf("SEARCH health_files USING COVERING INDEX health_files_versions (id_hex=?)", "SEARCH health_files USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)")
+            .all { it in pendingPlan }, true, "the status count since a pass reads only those ids from the index: $pendingPlan")
         eq(
             sql.rows("EXPLAIN QUERY PLAN SELECT rowid FROM health_files WHERE id_hex='x' AND complete=1 ORDER BY first_seen DESC LIMIT 1").map { it.substringAfterLast("|") },
             listOf("SEARCH health_files USING COVERING INDEX health_files_versions (id_hex=?)"),

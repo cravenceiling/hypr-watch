@@ -284,31 +284,49 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
 
     // ---- ingest (HealthIngest.Store) ----
 
-    // Reads only health_files_versions, never the rows, whose raw BLOB puts these columns on overflow pages.
-    override fun versions(): List<FileVersion> =
-        sql.query("SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions", emptyList()) { c ->
+    // seq is the rowid. health_files has no INTEGER PRIMARY KEY, nothing deletes its rows and nothing
+    // runs VACUUM, so SQLite gives each new row max(rowid)+1 and a row commits after every lower one.
+    override fun lastSeq(): Long = sql.query("SELECT coalesce(max(rowid),0) FROM health_files", emptyList()) { c -> if (c.next()) c.long(0) else 0L }
+
+    /** Every version. */
+    fun versions(): List<FileVersion> = versions(0, Long.MAX_VALUE)
+
+    /** Every mark. */
+    fun ingested(): Map<String, IngestMark> = ingested(0, Long.MAX_VALUE)
+
+    // Reads only health_files_versions, never the rows, whose raw BLOB puts these columns on overflow
+    // pages. Android reads a long result in windows, running the query again for each one; the bound
+    // on rowid keeps a version saved meanwhile from shifting the rows between windows.
+    override fun versions(after: Long, through: Long): List<FileVersion> =
+        sql.query("SELECT id_hex,crc,first_seen,rowid FROM health_files INDEXED BY health_files_versions WHERE ${since(after)}", sinceArgs(after, through)) { c ->
             val out = ArrayList<FileVersion>()
             while (c.next()) out.add(FileVersion(c.string(0), c.long(1), c.long(2), c.long(3)))
             out
         }
 
-    override fun ingested(): Map<String, IngestMark> =
-        sql.query("SELECT id_hex,crc,parser_version,versions FROM health_ingest", emptyList()) { c ->
+    override fun ingested(after: Long, through: Long): Map<String, IngestMark> =
+        sql.query(
+            "SELECT id_hex,crc,parser_version,versions FROM health_ingest" + if (after == 0L) "" else " WHERE $ADDED",
+            if (after == 0L) emptyList() else listOf(after.toString(), through.toString()),
+        ) { c ->
             val out = HashMap<String, IngestMark>()
             while (c.next()) out[c.string(0)] = IngestMark(c.long(1), c.long(2).toInt(), c.long(3).toInt())
             out
         }
 
-    /** The ids HealthIngest.pending() would return, for the equivalence test. */
-    fun pendingIds(parserVersion: Int): Set<String> =
-        sql.query(PENDING_IDS, listOf(parserVersion.toString())) { c ->
+    /** The ids HealthIngest.pending() would return for [versions] and [ingested] with the same arguments, for the equivalence tests. */
+    fun pendingIds(parserVersion: Int, after: Long = 0, through: Long = Long.MAX_VALUE): Set<String> =
+        sql.query(pendingSql(after), sinceArgs(after, through) + parserVersion.toString()) { c ->
             val out = HashSet<String>()
             while (c.next()) out.add(c.string(0))
             out
         }
 
-    override fun pendingCount(parserVersion: Int): Int =
-        sql.query("SELECT COUNT(*) FROM ($PENDING_IDS)", listOf(parserVersion.toString())) { c -> c.next(); c.long(0).toInt() }
+    /** Every pending id's count, for the equivalence tests. */
+    fun pendingCount(parserVersion: Int): Int = pendingCount(parserVersion, 0, Long.MAX_VALUE)
+
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long): Int =
+        sql.query("SELECT COUNT(*) FROM (${pendingSql(after)})", sinceArgs(after, through) + parserVersion.toString()) { c -> c.next(); c.long(0).toInt() }
 
     override fun raw(idHex: String, crc: Long): ByteArray? {
         val size = sql.query("SELECT size FROM health_files WHERE id_hex=? AND crc=?", listOf(idHex, crc.toString())) { c -> if (c.next()) c.long(0) else null }
@@ -715,10 +733,6 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
         private const val MINUTE_HOURS_UNBUILT = "minute_hours_unbuilt"
         // About 110 ms of the 3-year account's build on the host per chunk, so a file save waits at most that long.
         private const val MINUTE_HOURS_CHUNK = 60L
-        // HealthIngest.pending()'s rules: no mark, another version count, or another parser version.
-        private const val PENDING_IDS =
-            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions GROUP BY id_hex) f " +
-                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
         private val DERIVED = listOf("health_minutes", "health_daily", "health_sleep", "health_manual", "health_workouts")
         private const val SLEEP_COLUMNS =
             "bed_time,wakeup_time,tz_offset,finished,breathing_quality,total_minutes,deep_minutes,light_minutes,rem_minutes,awake_minutes,source,stages," +
@@ -745,7 +759,20 @@ class HealthTables(private val sql: HealthSql, private val watchOnly: Boolean = 
 
         private const val FILES_INDEX = "CREATE INDEX IF NOT EXISTS health_files_versions ON health_files(id_hex,first_seen,crc,complete)"
 
-        // Version 10: an ingest reads the longest night from here instead of from every sleep row.
+        // Ids with a version in the rowid range bound to its two arguments; id_hex comes before the raw BLOB, so no overflow page is read.
+        private const val ADDED = "id_hex IN (SELECT id_hex FROM health_files WHERE rowid>? AND rowid<=?)"
+
+        /** The health_files rows versions(after, through) reads, with [sinceArgs] bound. */
+        private fun since(after: Long) = "rowid<=?" + if (after == 0L) "" else " AND $ADDED"
+
+        private fun sinceArgs(after: Long, through: Long) = (if (after == 0L) listOf(through) else listOf(through, after, through)).map(Long::toString)
+
+        /** HealthIngest.pending()'s rules over those rows: no mark, another version count, or another parser version, bound last. */
+        private fun pendingSql(after: Long) =
+            "SELECT f.id_hex FROM (SELECT id_hex,COUNT(*) AS versions FROM health_files INDEXED BY health_files_versions WHERE ${since(after)} GROUP BY id_hex) f " +
+                "LEFT JOIN health_ingest i ON i.id_hex=f.id_hex WHERE i.id_hex IS NULL OR i.versions<>f.versions OR i.parser_version<>?"
+
+        // Version 11: an ingest reads the longest night from here instead of from every sleep row.
         private const val SLEEP_LENGTH_INDEX = "CREATE INDEX IF NOT EXISTS health_sleep_length ON health_sleep(wakeup_time-bed_time)"
 
         /** True for a row of [table] (aliased [row]) unless a higher-ranked file has a row with the same [key]. */

@@ -112,11 +112,13 @@ class HealthStore(c: Context) : SQLiteOpenHelper(c, "health.db", null, HealthTab
     // Ingest and queries are not locked(): SQLite serializes the writes, and WAL keeps long reads
     // from blocking the Bluetooth thread's saves.
 
-    override fun versions(): List<FileVersion> = open { tables.versions() }
+    override fun lastSeq(): Long = open { tables.lastSeq() }
 
-    override fun ingested(): Map<String, IngestMark> = open { tables.ingested() }
+    override fun versions(after: Long, through: Long): List<FileVersion> = open { tables.versions(after, through) }
 
-    override fun pendingCount(parserVersion: Int): Int = open { tables.pendingCount(parserVersion) }
+    override fun ingested(after: Long, through: Long): Map<String, IngestMark> = open { tables.ingested(after, through) }
+
+    override fun pendingCount(parserVersion: Int, after: Long, through: Long): Int = open { tables.pendingCount(parserVersion, after, through) }
 
     override fun raw(idHex: String, crc: Long): ByteArray? = open { tables.raw(idHex, crc) }
 
