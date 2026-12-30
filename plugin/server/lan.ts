@@ -1,9 +1,11 @@
 import tls from 'node:tls';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
+import { createGunzip } from 'node:zlib';
 import { z } from 'zod';
 
 export const IDENTITY_ERROR="This phone's identity changed or someone is intercepting. Run `npx hypr-watch setup` again.";
+export const DAMAGED_ERROR="The phone's reply was cut off or damaged.";
 export const REVOKED_ERROR='This computer was revoked on the phone. Run `npx hypr-watch setup` again.';
 export class LanError extends Error {
   readonly kind:'connect'|'pin'|'revoked'|'request';
@@ -33,18 +35,21 @@ export async function lanRequest(endpoint:Endpoint,options:{path:string;method?:
       const data=options.prepare?await options.prepare(spki):options.data;
       clearTimeout(timer);
       const body=data===undefined?undefined:Buffer.from(JSON.stringify(data));
-      const headers:Record<string,string|number>={'Content-Type':'application/json'};
+      const headers:Record<string,string|number>={'Content-Type':'application/json','Accept-Encoding':'gzip'};
       if (options.token) headers.Authorization='Bearer '+options.token;
       if (body) headers['Content-Length']=body.length;
       const request=http.request({host:endpoint.host,port:endpoint.port,path:options.path,method:options.method??'GET',headers,createConnection:()=>socket},response=>{
         const chunks:Buffer[]=[];
         let size=0;
-        response.on('data',(chunk:Buffer)=>{
+        const decoded=response.headers['content-encoding']==='gzip'?response.pipe(createGunzip()):response;
+        decoded.on('data',(chunk:Buffer)=>{
           size+=chunk.length;
-          if(options.maxResponseBytes!==undefined && size>options.maxResponseBytes) {fail(new Error('Phone response is too large.'));response.destroy();return;}
+          if(options.maxResponseBytes!==undefined && size>options.maxResponseBytes) {fail(new Error('Phone response is too large.'));decoded.destroy();response.destroy();return;}
           chunks.push(chunk);
         });response.on('error',fail);
-        response.on('end',()=>{
+        // zlib's own text ("incorrect header check") means nothing to the person reading the tool result.
+        if(decoded!==response) decoded.on('error',()=>fail(new Error(DAMAGED_ERROR)));
+        decoded.on('end',()=>{
           try {
             if (response.statusCode===401) throw new LanError(REVOKED_ERROR,'revoked',true);
             const result=z.record(z.string(),z.unknown()).parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));

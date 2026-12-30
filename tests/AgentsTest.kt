@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.security.SecureRandom
+import java.util.zip.GZIPInputStream
 
 /** Pairing math against the PC's vectors, the pairing window, agent tokens and the LAN listener's rules. */
 object AgentsTest {
@@ -275,6 +276,18 @@ object AgentsTest {
             check(get(m, p) == "HTTP/1.1 404 Error {\"error\":\"Not available over Wi-Fi\"}", "Refused: $route")
         }
         check(routed.size == count, "No refused route reached the handler")
+
+        val payload = JSONObject().put("notes", "Large Wi-Fi note list".repeat(5000))
+        val compressedInput = ByteArrayInputStream("GET /api/notes HTTP/1.1\r\nAuthorization: Bearer $token\r\nAccept-Encoding: gzip\r\n\r\n".toByteArray())
+        val compressedOut = ByteArrayOutputStream()
+        Http.serve(compressedInput, compressedOut) { head ->
+            api.handle(head, compressedInput, compressedOut, "10.0.0.5", spki) { _, _, _, _ -> payload }
+        }
+        val compressedWire = compressedOut.toByteArray()
+        val compressedHeaders = compressedWire.toString(Charsets.ISO_8859_1).substringBefore("\r\n\r\n")
+        check(compressedHeaders.contains("\r\nContent-Encoding: gzip\r\n") && compressedHeaders.contains("\r\nVary: Accept-Encoding\r\n"), "Wi-Fi enables negotiated gzip")
+        val compressedBody = compressedWire.copyOfRange(compressedHeaders.length + 4, compressedWire.size)
+        check(GZIPInputStream(ByteArrayInputStream(compressedBody)).use { it.readBytes() }.contentEquals(payload.toString().toByteArray()), "Wi-Fi JSON decompresses exactly")
 
         // Browsers are refused even with a valid token; the master token is never an agent token.
         check(get("GET", "/api/status", extra = "Origin: http://evil.example\r\n").startsWith("HTTP/1.1 403 "), "Origin: 403")

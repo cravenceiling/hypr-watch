@@ -450,7 +450,7 @@ class AgentApi(private val store: AgentStore, private val window: PairingWindow,
             }
             if (!allowed(head.method, head.path)) return Http.json(out, 404, "{\"error\":\"Not available over Wi-Fi\"}")
             authenticated()
-            Http.answer(head, input, out) { body, raw -> route(head.method, head.path, body, raw) }
+            Http.answer(head, input, out, compress = true) { body, raw -> route(head.method, head.path, body, raw) }
         } catch (e: StackOverflowError) {
             throw IOException("Request body nested too deeply")
         }

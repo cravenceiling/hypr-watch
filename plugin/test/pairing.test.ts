@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { X509Certificate,createHash,pbkdf2Sync,createHmac,timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { pair,normaliseCode,pairingKey,pairingProof } from '../server/pairing.ts';
-import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR } from '../server/lan.ts';
+import { lanRequest,LanError,IDENTITY_ERROR,REVOKED_ERROR,DAMAGED_ERROR } from '../server/lan.ts';
 import { createCall } from '../server/watch_client.ts';
 import { savePairing,readPairing,unpair,stateDir } from '../server/state.ts';
 import type { Pairing } from '../server/state.ts';
@@ -48,6 +49,27 @@ async function body(req:IncomingMessage):Promise<Record<string,unknown>> {
   return z.record(z.string(),z.unknown()).parse(JSON.parse(Buffer.concat(chunks).toString()));
 }
 function json(res:ServerResponse,status:number,value:unknown) {res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));}
+
+test('LAN requests decode gzip and keep plain responses and decoded limits',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'hypr-gzip-'));
+  const identity=certificate(dir,'phone');
+  const expected={notes:[{title:'A note ñ字',body:'a'.repeat(100000)}]};
+  const phone=await listen(identity,(req,res)=>{
+    assert.equal(req.headers['accept-encoding'],'gzip');
+    if(req.url==='/plain') {json(res,200,expected);return;}
+    const error=req.url==='/error',revoked=req.url==='/revoked';
+    const bytes=gzipSync(JSON.stringify(error?{error:'Try again later'}:expected));
+    res.writeHead(revoked?401:error?503:200,{'Content-Type':'application/json','Content-Encoding':'gzip'});
+    res.end(req.url==='/truncated'?bytes.subarray(0,bytes.length-8):req.url==='/corrupt'?Buffer.from('invalid gzip'):bytes);
+  });
+  try {
+    for(const path of ['/gzip','/plain']) assert.deepEqual((await lanRequest(phone.endpoint,{path,pin:identity.spki.toString('hex')})).body,expected);
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/gzip',maxResponseBytes:4096}),/Phone response is too large/);
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/error'}),error=>error instanceof LanError && error.kind==='request' && error.message==='Try again later');
+    await assert.rejects(lanRequest(phone.endpoint,{path:'/revoked'}),error=>error instanceof LanError && error.kind==='revoked');
+    for(const path of ['/truncated','/corrupt']) await assert.rejects(lanRequest(phone.endpoint,{path}),error=>error instanceof LanError && error.kind==='request' && error.message===DAMAGED_ERROR);
+  } finally {await phone.close();rmSync(dir,{recursive:true,force:true});}
+});
 
 test('real TLS pairing, wrong codes, MITM relay, fake phone, pins, revoke and private persistence',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'hypr-pair-')),prior=process.env.XDG_STATE_HOME;process.env.XDG_STATE_HOME=dir;
